@@ -583,12 +583,12 @@ namespace
 					REX::WARN("failed reading NPC roll record entry {}", i);
 					break;
 				}
-				std::uint32_t resolvedID = 0;
-				if (!a_intfc->ResolveFormID(saved.actorID, resolvedID) || !RE::TESForm::GetFormByID<RE::Actor>(resolvedID)) {
+				const auto resolvedID = a_intfc->ResolveFormID(saved.actorID);
+				if (!resolvedID || !RE::TESForm::GetFormByID<RE::Actor>(*resolvedID)) {
 					continue;
 				}
 				const auto effectEnd = std::find(std::begin(saved.effectID), std::end(saved.effectID), '\0');
-				loadedRolls[resolvedID] = std::string{ saved.effectID, static_cast<std::size_t>(effectEnd - std::begin(saved.effectID)) };
+				loadedRolls[*resolvedID] = std::string{ saved.effectID, static_cast<std::size_t>(effectEnd - std::begin(saved.effectID)) };
 			}
 		}
 		g_npcRolls = std::move(loadedRolls);
