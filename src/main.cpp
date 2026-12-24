@@ -50,14 +50,14 @@ namespace
 
 	struct SavedNPCRoll
 	{
-		RE::FormID actorID{ 0 };
+		std::uint32_t actorID{ 0 };
 		char       effectID[kSavedEffectIDLength]{};
 	};
 
 	std::vector<Core::Effect>          g_effects;
 	std::vector<Loaded>                g_loaded;
-	std::map<RE::FormID, std::string>  g_npcRolls;
-	std::unordered_set<RE::FormID>     g_vendorContainerIDs;
+	std::map<std::uint32_t, std::string>  g_npcRolls;
+	std::unordered_set<std::uint32_t>     g_vendorContainerIDs;
 	float                              g_chance = 0.1F;
 	float                              g_vendorChance = 0.1F;
 	float                              g_maxRating = 0.0F;
@@ -213,6 +213,16 @@ namespace
 		       static_cast<float>(a_armor.armorData.rating) <= g_maxRating;
 	}
 
+	// CommonLibF4 exposes Fallout 4 item names through TESFullName rather than
+	// the Skyrim-style TESBoundObject::GetName() helper.
+	const char* ArmorName(const RE::TESObjectARMO* a_armor)
+	{
+		if (const auto fullName = dynamic_cast<const RE::TESFullName*>(a_armor)) {
+			return fullName->GetFullName();
+		}
+		return "";
+	}
+
 	std::string SavedName(const RE::ExtraDataList* a_extra)
 	{
 		if (a_extra) {
@@ -307,7 +317,7 @@ namespace
 	// Each NPC receives one persistent roll the first time a vanity hat is worn
 	// after installation. The saved actor->effect mapping also follows the NPC
 	// when they change hats, so changing hats or reloading cells never rerolls them.
-	void ProcessNPC(RE::FormID a_actorID)
+	void ProcessNPC(std::uint32_t a_actorID)
 	{
 		if (a_actorID == kPlayerID) {
 			return;
@@ -350,7 +360,7 @@ namespace
 				}
 				if (!wornHat.stack->extra->HasType<RE::ExtraTextDisplayData>()) {
 					const char* current = wornHat.item->GetDisplayFullName(wornHat.stack->extra.get());
-					std::string name = current ? current : wornHat.armor->GetName();
+					std::string name = current ? current : ArmorName(wornHat.armor);
 					if (!effectID.empty()) {
 						if (const auto loaded = FindLoadedByID(effectID)) {
 							name = loaded->effect.prefix + " " + name;
@@ -403,7 +413,7 @@ namespace
 			return;
 		}
 
-		const char* rawName = armor->GetName();
+		const char* rawName = ArmorName(armor);
 		std::string name = rawName ? rawName : "";
 		if (name.empty()) {
 			return;
@@ -430,7 +440,7 @@ namespace
 	// Roll every previously-unmarked vanity-hat stack in a real merchant stock
 	// reference. ExtraTextDisplayData is saved with the item stack, so both a
 	// successful roll and a failed roll survive save/load and barter transfers.
-	void ProcessVendorStock(RE::FormID a_containerID)
+	void ProcessVendorStock(std::uint32_t a_containerID)
 	{
 		if (!g_vendorContainerIDs.contains(a_containerID)) {
 			return;
@@ -452,7 +462,7 @@ namespace
 					continue;
 				}
 				const char* current = item.GetDisplayFullName(stack->extra.get());
-				std::string name = current && *current ? current : armor->GetName();
+				std::string name = current && *current ? current : ArmorName(armor);
 				if (name.empty()) {
 					continue;
 				}
@@ -479,7 +489,7 @@ namespace
 		}
 	}
 
-	void QueueVendorStock(RE::FormID a_containerID)
+	void QueueVendorStock(std::uint32_t a_containerID)
 	{
 		if (a_containerID != 0 && g_vendorContainerIDs.contains(a_containerID)) {
 			F4SE::GetTaskInterface()->AddTask([a_containerID] { ProcessVendorStock(a_containerID); });
@@ -493,7 +503,7 @@ namespace
 		}
 	}
 
-	void QueueNPC(RE::FormID a_actorID)
+	void QueueNPC(std::uint32_t a_actorID)
 	{
 		if (a_actorID != 0 && a_actorID != kPlayerID) {
 			F4SE::GetTaskInterface()->AddTask([a_actorID] { ProcessNPC(a_actorID); });
@@ -549,7 +559,7 @@ namespace
 		if (!a_intfc) {
 			return;
 		}
-		std::map<RE::FormID, std::string> loadedRolls;
+		std::map<std::uint32_t, std::string> loadedRolls;
 		std::uint32_t type = 0;
 		std::uint32_t version = 0;
 		std::uint32_t length = 0;
@@ -573,7 +583,7 @@ namespace
 					REX::WARN("failed reading NPC roll record entry {}", i);
 					break;
 				}
-				RE::FormID resolvedID = 0;
+				std::uint32_t resolvedID = 0;
 				if (!a_intfc->ResolveFormID(saved.actorID, resolvedID) || !RE::TESForm::GetFormByID<RE::Actor>(resolvedID)) {
 					continue;
 				}
@@ -600,7 +610,7 @@ namespace
 		{
 			// Actor inventories are relevant only for NPC wear rolls. Vendor stock
 			// is separately recognized by its VENC merchant-container reference.
-			const auto queueActor = [](RE::FormID a_formID) {
+			const auto queueActor = [](std::uint32_t a_formID) {
 				if (a_formID != 0 && a_formID != kPlayerID && RE::TESForm::GetFormByID<RE::Actor>(a_formID)) {
 					QueueNPC(a_formID);
 				}

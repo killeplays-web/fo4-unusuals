@@ -53,3 +53,7 @@ Log: `Documents\My Games\Fallout4\F4SE\fo4-unusuals.log`.
 ## Not included
 
 The source archive is not a compiled Windows DLL. The GitHub Actions workflow builds the plugin on Windows. The separate effects-pack archive is data-only and requires the updated 0.2.1 DLL for NPC, world, and vendor-stock rolls plus loose-NIF auto-discovery. The vanilla particle meshes and textures are not redistributed.
+
+### Build compatibility correction (0.2.1)
+
+The source uses `std::uint32_t` for Fallout 4 form IDs. The pinned CommonLibF4 revision does not expose the Skyrim-style `RE::FormID` alias. Armor display names are read through the `RE::TESFullName` component, which is the CommonLibF4 API for item names. These corrections preserve the serialized NPC-roll record layout and the existing `LHAT` serialization ID.
