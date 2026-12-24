@@ -1,0 +1,38 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+      - name: Get CommonLibF4 (pinned)
+        run: |
+          git clone https://github.com/Dear-Modding-FO4/commonlibf4.git lib/commonlibf4
+          git -C lib/commonlibf4 checkout e69da603a6a8aaad3f4427d785b9a456e95b70c4
+          git -C lib/commonlibf4 submodule update --init --recursive
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          cl /nologo /std:c++20 /EHsc tests/test_core.cpp /Febuild/test_core.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build\test_core.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build
+        run: |
+          xmake f -y -m releasedbg
+          xmake build -y fo4-unusuals
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Recurse data/* dist/
+          $dll = Get-ChildItem build -Recurse -Filter fo4-unusuals.dll | Select-Object -First 1
+          if (-not $dll) { throw "DLL not found" }
+          Copy-Item $dll.FullName dist/F4SE/Plugins/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fo4-unusuals
+          path: dist
