@@ -1,0 +1,16 @@
+DROP-IN EFFECTS
+
+To add a custom effect, place one Fallout 4-compatible .NIF particle mesh in this
+folder and restart the game. Do not edit an INI or rebuild the DLL.
+
+The file name becomes the effect name. Examples:
+  radioactive_orbit.nif  -> Radioactive Orbit
+  blue_sparks.nif        -> Blue Sparks
+
+The NIF must be under Data\Meshes and can reference textures already installed
+by Fallout 4 or another installed mod. The plugin looks for files in this folder
+only; subfolders are not scanned.
+
+Bundled effect definitions in Data\F4SE\Plugins\fo4-unusuals\effects\ are
+separate presets that point to vanilla Fallout 4 mesh paths and do not include
+copies of Bethesda game assets.
