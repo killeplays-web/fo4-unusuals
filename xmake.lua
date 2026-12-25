@@ -7,6 +7,7 @@ set_languages("c++23")
 set_encodings("utf-8")
 add_rules("mode.releasedbg")
 add_requires("minhook")
+add_defines("NOMINMAX")
 
 target("fo4-unusuals", function()
     add_rules("commonlibf4.plugin", {
