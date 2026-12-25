@@ -2,7 +2,7 @@ set_xmakever("3.0.0")
 includes("lib/commonlibf4")
 
 set_project("fo4-unusuals")
-set_version("0.3.0")
+set_version("0.3.1")
 set_languages("c++23")
 set_encodings("utf-8")
 add_rules("mode.releasedbg")

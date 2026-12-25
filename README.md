@@ -1,4 +1,4 @@
-# FO4 Unusuals 0.3.0
+# FO4 Unusuals 0.3.1
 
 ## Value bonus
 
@@ -42,17 +42,17 @@ The NIF itself must already be installed at that path, and its material/texture 
 
 ## Rolling behavior
 
-- Each NPC gets exactly one roll the first time an eligible vanity hat is detected after this version is installed. An NPC's saved roll is tied to that actor FormID, not to a particular hat, so changing hats or reloading cells does not reroll them. Failed rolls are saved too.
-- NPC results, including a failed chance roll, are written through F4SE serialization into the save. The selected effect follows that NPC to later hats.
+- Each NPC gets exactly one roll, the first time they are detected wearing an unnamed vanity hat. Only that hat can receive the effect. Changing hats or reloading cells does not reroll them.
+- NPC results, including a failed chance roll, are written through F4SE serialization into the save. The visual follows the effect in the hat's name, whoever wears it.
 - At new game/save load, the plugin scans actors currently present in Fallout 4's process lists. Other NPCs are processed when they load, equip an item, or receive/lose inventory items. NPCs in unloaded cells are processed the next time they load or equip something.
-- The player character is excluded: the plugin never scans, rolls, renames, or applies particle effects to the player's worn hats or inventory. Ordinary containers, including player-owned containers, are ignored. An item that was rolled while it was vendor stock keeps that item-instance name if purchased, but the plugin still does not process or apply a worn effect to the player.
-- Game/plugin-placed world hat references receive their own one-time chance roll. Both successful and failed rolls are marked on the reference and survive save/load. Runtime-generated references (`FFxxxxxx`), including hats dropped by the player, are ignored completely and never roll or receive an effect.
+- The player never rolls or renames hats, but an effect hat shows its visual while the player wears it. Ordinary containers are not rolled.
+- Game/plugin-placed world hat references receive their own one-time chance roll. Both successful and failed rolls are marked on the reference and survive save/load. Dropped hats (`FFxxxxxx`) show the effect they already have but never roll.
 - Vendor stock is processed only through merchant-container references linked from vendor factions (`VENC`). The plugin scans these stock containers when a barter menu opens, when a stock container loads or changes, and after loading/new game. Each eligible stock stack receives one chance roll, with successful and failed results marked on that stack so existing stock does not reroll. Ordinary containers and player-owned storage are not included.
 - `chance` controls NPC wear and placed-world rolls. `vendor_stock_chance` controls vendor stock separately; `-1` (the default) inherits `chance`. `max_armor_rating` filters eligible headgear in all three paths.
 
 ## First test
 
-Use a separate save. Set `chance=1` and `vendor_stock_chance=1` in `Data\F4SE\Plugins\fo4-unusuals\settings.ini`. Verify a qualifying hat on an NPC, a placed hat in the world, and a hat in vendor stock. Player-dropped hats and player-owned containers should remain untouched. Set the chance values back afterward.
+Use a separate save. Set `chance=1` and `vendor_stock_chance=1` in `Data\F4SE\Plugins\fo4-unusuals\settings.ini`. Verify a qualifying hat on an NPC, a placed hat in the world, and a hat in vendor stock. Then wear and drop an effect hat: the visual should show both times. Also give a companion two plain hats: at most one should gain an effect. Set the chance values back afterward.
 
 Log: `Documents\My Games\Fallout4\F4SE\fo4-unusuals.log`.
 

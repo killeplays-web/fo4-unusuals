@@ -44,7 +44,7 @@ namespace
 		RE::BGSArtObject* art{ nullptr };
 	};
 
-	struct NPCWornHat
+	struct WornHat
 	{
 		RE::TESObjectARMO*       armor{ nullptr };
 		RE::BGSInventoryItem*    item{ nullptr };
@@ -277,9 +277,9 @@ namespace
 	// Call while the actor's inventoryList write lock is held. Fallout 4 stores
 	// equipped NPC outfit instances in BGSInventoryItem stacks, just like the
 	// player's inventoryList; the stack equip flags identify the worn instance.
-	NPCWornHat FindNPCWornHat(RE::Actor* a_actor)
+	WornHat FindWornHat(RE::Actor* a_actor)
 	{
-		NPCWornHat result;
+		WornHat result;
 		if (!a_actor || !a_actor->inventoryList) {
 			return result;
 		}
@@ -335,9 +335,8 @@ namespace
 		a_ref->ApplyArtObject(a_loaded.art, -1.0F, nullptr, false, false, node);
 	}
 
-	// Each NPC receives one persistent roll the first time a vanity hat is worn
-	// after installation. The saved actor->effect mapping also follows the NPC
-	// when they change hats, so changing hats or reloading cells never rerolls them.
+	// Each NPC receives one persistent roll the first time they wear an unnamed
+	// vanity hat. Changing hats or reloading cells never rerolls them.
 	void ProcessNPC(std::uint32_t a_actorID)
 	{
 		if (a_actorID == kPlayerID) {
@@ -352,12 +351,12 @@ namespace
 			return;
 		}
 
-		NPCWornHat wornHat;
-		std::string effectID;
+		WornHat wornHat;
+		std::string savedName;
 		bool hasHat = false;
 		{
 			const RE::BSAutoWriteLock lock{ actor->inventoryList->rwLock };
-			wornHat = FindNPCWornHat(actor);
+			wornHat = FindWornHat(actor);
 			if (wornHat.armor && wornHat.item && wornHat.stack) {
 				hasHat = true;
 				const auto base = actor->GetObjectReference();
@@ -366,36 +365,26 @@ namespace
 					g_npcRolls.erase(a_actorID);  // the ID now belongs to someone else
 				}
 				g_npcBases[a_actorID] = baseID;
-				auto roll = g_npcRolls.find(a_actorID);
-				if (roll == g_npcRolls.end()) {
-					std::string newEffectID;
-					if (!g_effects.empty() && Roll() < g_chance) {
-						if (const auto effect = Core::Pick(g_effects, Roll())) {
-							newEffectID = effect->id;
-						}
-					}
-					roll = g_npcRolls.emplace(a_actorID, std::move(newEffectID)).first;
-					REX::INFO("NPC {:08X} received its one-time hat roll: {}", a_actorID,
-						roll->second.empty() ? "no effect" : roll->second);
-				}
-				effectID = roll->second;
+				// One roll per NPC, spent only on an unnamed hat they are
+				// wearing. Later hats are never renamed by this NPC.
+				const bool named = wornHat.stack->extra && wornHat.stack->extra->HasType<RE::ExtraTextDisplayData>();
+				if (!named && !g_effects.empty() && !g_npcRolls.contains(a_actorID)) {
+					const Core::Effect* effect = Roll() < g_chance ? Core::Pick(g_effects, Roll()) : nullptr;
+					g_npcRolls.emplace(a_actorID, effect ? effect->id : std::string{});
+					REX::INFO("NPC {:08X} received its one-time hat roll: {}", a_actorID, effect ? effect->id : "no effect");
 
-				// Name only successful rolls, and preserve existing name overrides.
-				if (!effectID.empty() && !wornHat.stack->extra) {
-					wornHat.stack->extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
-				}
-				if (!effectID.empty() && !wornHat.stack->extra->HasType<RE::ExtraTextDisplayData>()) {
 					const char* current = wornHat.item->GetDisplayFullName(wornHat.stack->extra.get());
-					std::string name = current ? current : ArmorName(wornHat.armor);
-					if (!effectID.empty()) {
-						if (const auto loaded = FindLoadedByID(effectID)) {
-							name = loaded->effect.prefix + " " + name;
+					const std::string name = current && *current ? current : ArmorName(wornHat.armor);
+					if (effect && !name.empty()) {
+						if (!wornHat.stack->extra) {
+							wornHat.stack->extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
 						}
-					}
-					if (!name.empty()) {
-						wornHat.stack->extra->SetOverrideName(name.c_str());
+						wornHat.stack->extra->SetOverrideName(Core::ApplyPrefix(name, effect).c_str());
 					}
 				}
+
+				// The visual follows the hat's name, whoever wears it.
+				savedName = SavedName(wornHat.stack->extra.get());
 			}
 		}
 
@@ -403,20 +392,43 @@ namespace
 			StopEffects(actor);
 			return;
 		}
-		if (const auto loaded = FindLoadedByID(effectID)) {
+		if (const auto loaded = FindLoaded(savedName)) {
 			Apply(actor, *loaded, true);
 		} else {
 			StopEffects(actor);
 		}
 	}
 
-	void ProcessPlacedWorldItem(std::uint32_t a_formID)
+	// The player never rolls or renames anything; this only shows the effect of
+	// an already-named hat they are wearing.
+	void ProcessPlayer()
 	{
-		// Runtime references (FFxxxxxx), including hats dropped by the player,
-		// are deliberately ignored. Only game/plugin-placed references roll.
-		if (Core::IsGeneratedReferenceID(a_formID)) {
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player || !player->inventoryList) {
 			return;
 		}
+		std::string savedName;
+		{
+			const RE::BSAutoReadLock lock{ player->inventoryList->rwLock };
+			const auto wornHat = FindWornHat(player);
+			if (wornHat.stack) {
+				savedName = SavedName(wornHat.stack->extra.get());
+			}
+		}
+		if (const auto loaded = FindLoaded(savedName)) {
+			Apply(player, *loaded, true);
+		} else {
+			StopEffects(player);
+		}
+	}
+
+	void QueuePlayer()
+	{
+		F4SE::GetTaskInterface()->AddTask([] { ProcessPlayer(); });
+	}
+
+	void ProcessWorldItem(std::uint32_t a_formID)
+	{
 		const auto ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(a_formID);
 		if (!ref || !ref->GetObjectReference()) {
 			return;
@@ -436,7 +448,8 @@ namespace
 			}
 			return;
 		}
-		if (g_effects.empty() || g_worldRolls.contains(a_formID)) {
+		// Dropped hats (FFxxxxxx) show an existing effect above but never roll.
+		if (Core::IsGeneratedReferenceID(a_formID) || g_effects.empty() || g_worldRolls.contains(a_formID)) {
 			return;
 		}
 
@@ -746,6 +759,9 @@ namespace
 					QueueNPC(a_formID);
 				}
 			};
+			if (a_event.newContainerFormID == kPlayerID || a_event.oldContainerFormID == kPlayerID) {
+				QueuePlayer();
+			}
 			queueActor(a_event.newContainerFormID);
 			queueActor(a_event.oldContainerFormID);
 			// Hats the player sells count as already rolled, so they cannot be farmed.
@@ -763,8 +779,12 @@ namespace
 
 		RE::BSEventNotifyControl ProcessEvent(const RE::TESEquipEvent& a_event, RE::BSTEventSource<RE::TESEquipEvent>*) override
 		{
-			if (a_event.actor && a_event.actor->GetFormID() != kPlayerID) {
-				QueueNPC(a_event.actor->GetFormID());
+			if (a_event.actor) {
+				if (a_event.actor->GetFormID() == kPlayerID) {
+					QueuePlayer();
+				} else {
+					QueueNPC(a_event.actor->GetFormID());
+				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -774,18 +794,14 @@ namespace
 			if (a_event.loaded) {
 				const auto id = a_event.formID;
 				if (id == kPlayerID) {
-					// The player is deliberately excluded from all roll/effect paths.
-					return RE::BSEventNotifyControl::kContinue;
-				}
-				if (RE::TESForm::GetFormByID<RE::Actor>(id)) {
-					// Dynamic NPC references are still valid NPCs and must not be
-					// filtered out by the world-item dropped-reference check.
+					QueuePlayer();
+				} else if (RE::TESForm::GetFormByID<RE::Actor>(id)) {
 					QueueNPC(id);
-				} else if (!Core::IsGeneratedReferenceID(id)) {
-					// Only static game/plugin-placed objects are eligible here; runtime
-					// dropped references (including player drops) remain untouched.
-					QueueVendorStock(id);
-					F4SE::GetTaskInterface()->AddTask([id] { ProcessPlacedWorldItem(id); });
+				} else {
+					if (!Core::IsGeneratedReferenceID(id)) {
+						QueueVendorStock(id);
+					}
+					F4SE::GetTaskInterface()->AddTask([id] { ProcessWorldItem(id); });
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -819,6 +835,7 @@ namespace
 			}
 		} else if (a_message->type == F4SE::MessagingInterface::kPostLoadGame ||
 			       a_message->type == F4SE::MessagingInterface::kNewGame) {
+			QueuePlayer();
 			QueueLoadedNPCs();
 			QueueAllVendorStock();
 		}
