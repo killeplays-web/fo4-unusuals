@@ -23,6 +23,11 @@ int main()
 	CHECK(Core::Match(effects, "Bowler Hat") == nullptr);
 	CHECK(Core::Match(effects, "Flames") == nullptr);
 
+	CHECK(Core::ValueBonus(0, 0.0F, 2500, 5000, 200) == 2500);
+	CHECK(Core::ValueBonus(200, 1.0F, 2500, 5000, 200) == 5000);
+	CHECK(Core::ValueBonus(9999, 9.0F, 2500, 5000, 200) == 5000);
+	CHECK(Core::ValueBonus(100, 0.5F, 2500, 5000, 200) == 3750);
+
 	std::printf(failures ? "tests failed\n" : "all tests passed\n");
 	return failures != 0;
 }

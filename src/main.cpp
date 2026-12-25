@@ -2,6 +2,7 @@
 #include <RE/Fallout.h>
 #include <RE/M/MenuOpenCloseEvent.h>
 #include <RE/U/UI.h>
+#include <MinHook.h>
 
 #include <algorithm>
 #include <array>
@@ -28,7 +29,9 @@ namespace
 	constexpr std::uint32_t kFactionVendorFlag = 1u << 14;  // FACT DATA vendor flag
 	constexpr std::uint32_t kSerializationID = 0x4C484154;  // LHAT
 	constexpr std::uint32_t kNPCRecord = 0x4E504353;        // NPCS
-	constexpr std::uint32_t kNPCRecordVersion = 1;
+	constexpr std::uint32_t kNPCRecordVersion = 2;
+	constexpr std::uint32_t kWorldRecord = 0x57524C44;      // WRLD
+	constexpr std::uint32_t kVendorRecord = 0x56454E44;     // VEND
 	constexpr std::size_t   kSavedEffectIDLength = 128;
 
 	const std::filesystem::path kRoot{ "Data/F4SE/Plugins/fo4-unusuals" };
@@ -51,12 +54,20 @@ namespace
 	struct SavedNPCRoll
 	{
 		std::uint32_t actorID{ 0 };
+		std::uint32_t baseID{ 0 };
 		char       effectID[kSavedEffectIDLength]{};
 	};
 
 	std::vector<Core::Effect>          g_effects;
 	std::vector<Loaded>                g_loaded;
 	std::map<std::uint32_t, std::string>  g_npcRolls;
+	std::map<std::uint32_t, std::uint32_t> g_npcBases;  // detects reused FFxxxxxx actor IDs
+	std::unordered_set<std::uint32_t>     g_worldRolls;
+	// (container, armor) -> unnamed hats already rolled or sold by the player
+	std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> g_vendorSeen;
+	std::int32_t g_bonusMin = 2500;
+	std::int32_t g_bonusMax = 5000;
+	float        g_hatValueForMax = 200.0F;
 	std::unordered_set<std::uint32_t>     g_vendorContainerIDs;
 	float                              g_chance = 0.1F;
 	float                              g_vendorChance = 0.1F;
@@ -119,6 +130,10 @@ namespace
 		g_vendorChance = configuredVendorChance < 0.0F ? g_chance : std::clamp(configuredVendorChance, 0.0F, 1.0F);
 		g_maxRating = Core::Number(settings, "max_armor_rating", g_maxRating);
 
+		g_bonusMin = std::max(0, static_cast<std::int32_t>(Core::Number(settings, "bonus_min", 2500.0F)));
+		g_bonusMax = std::max(g_bonusMin, static_cast<std::int32_t>(Core::Number(settings, "bonus_max", 5000.0F)));
+		g_hatValueForMax = Core::Number(settings, "hat_value_for_max", 200.0F);
+
 		std::error_code ec;
 		std::filesystem::create_directories(kEffectDefinitions, ec);
 		ec.clear();
@@ -135,7 +150,7 @@ namespace
 					continue;
 				}
 				g_effects.push_back({ entry.path().stem().string(), values["prefix"], values["mesh"],
-					values["node"].empty() ? "HEAD" : values["node"], Core::Number(values, "weight", 1.0F) });
+					values["node"].empty() ? "HEAD" : values["node"], Core::Number(values, "weight", 1.0F), Core::Number(values, "value_tier", 0.5F) });
 			}
 		}
 
@@ -217,10 +232,8 @@ namespace
 	// the Skyrim-style TESBoundObject::GetName() helper.
 	const char* ArmorName(const RE::TESObjectARMO* a_armor)
 	{
-		if (const auto fullName = dynamic_cast<const RE::TESFullName*>(a_armor)) {
-			return fullName->GetFullName();
-		}
-		return "";
+		const auto name = a_armor->GetFullName();
+		return name ? name : "";
 	}
 
 	std::string SavedName(const RE::ExtraDataList* a_extra)
@@ -284,26 +297,34 @@ namespace
 		return result;
 	}
 
-	void StopEffects(RE::TESObjectREFR* a_ref)
+	// Stops our effects on a_ref, leaving one instance of a_keep running.
+	// Returns true if a_keep was already running.
+	bool StopEffects(RE::TESObjectREFR* a_ref, const RE::BGSArtObject* a_keep = nullptr)
 	{
+		bool kept = false;
 		const auto lists = RE::ProcessLists::GetSingleton();
 		if (!lists) {
-			return;
+			return kept;
 		}
-		lists->ForEachModelEffect([a_ref](RE::ModelReferenceEffect* a_effect) {
+		lists->ForEachModelEffect([&](RE::ModelReferenceEffect* a_effect) {
 			const bool ours = std::any_of(g_loaded.begin(), g_loaded.end(),
 				[a_effect](const Loaded& a_loaded) { return a_loaded.art && a_loaded.art == a_effect->artObject; });
-			if (ours && a_effect->target.get().get() == a_ref) {
-				a_effect->finished = true;
+			if (ours && !a_effect->finished && a_effect->target.get().get() == a_ref) {
+				if (!kept && a_keep && a_effect->artObject == a_keep) {
+					kept = true;
+				} else {
+					a_effect->finished = true;
+				}
 			}
 			return RE::BSContainer::ForEachResult::kContinue;
 		});
+		return kept;
 	}
 
 	void Apply(RE::TESObjectREFR* a_ref, const Loaded& a_loaded, bool a_worn)
 	{
 		const auto root = a_ref->Get3D();
-		if (!root || !a_loaded.art) {
+		if (!root || !a_loaded.art || StopEffects(a_ref, a_loaded.art)) {
 			return;
 		}
 		RE::NiAVObject* node = nullptr;
@@ -339,6 +360,12 @@ namespace
 			wornHat = FindNPCWornHat(actor);
 			if (wornHat.armor && wornHat.item && wornHat.stack) {
 				hasHat = true;
+				const auto base = actor->GetObjectReference();
+				const auto baseID = base ? base->GetFormID() : 0;
+				if (Core::IsGeneratedReferenceID(a_actorID) && g_npcBases[a_actorID] != 0 && g_npcBases[a_actorID] != baseID) {
+					g_npcRolls.erase(a_actorID);  // the ID now belongs to someone else
+				}
+				g_npcBases[a_actorID] = baseID;
 				auto roll = g_npcRolls.find(a_actorID);
 				if (roll == g_npcRolls.end()) {
 					std::string newEffectID;
@@ -353,12 +380,11 @@ namespace
 				}
 				effectID = roll->second;
 
-				// Preserve existing item-name overrides. Otherwise write the chosen
-				// effect prefix (or plain name for a failed roll) as the NPC's marker.
-				if (!wornHat.stack->extra) {
+				// Name only successful rolls, and preserve existing name overrides.
+				if (!effectID.empty() && !wornHat.stack->extra) {
 					wornHat.stack->extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
 				}
-				if (!wornHat.stack->extra->HasType<RE::ExtraTextDisplayData>()) {
+				if (!effectID.empty() && !wornHat.stack->extra->HasType<RE::ExtraTextDisplayData>()) {
 					const char* current = wornHat.item->GetDisplayFullName(wornHat.stack->extra.get());
 					std::string name = current ? current : ArmorName(wornHat.armor);
 					if (!effectID.empty()) {
@@ -377,9 +403,10 @@ namespace
 			StopEffects(actor);
 			return;
 		}
-		StopEffects(actor);
 		if (const auto loaded = FindLoadedByID(effectID)) {
 			Apply(actor, *loaded, true);
+		} else {
+			StopEffects(actor);
 		}
 	}
 
@@ -409,7 +436,7 @@ namespace
 			}
 			return;
 		}
-		if (g_effects.empty()) {
+		if (g_effects.empty() || g_worldRolls.contains(a_formID)) {
 			return;
 		}
 
@@ -426,11 +453,12 @@ namespace
 				name = Core::ApplyPrefix(name, effect);
 			}
 		}
-		if (!ref->extraList) {
-			ref->extraList = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
-		}
-		ref->extraList->SetOverrideName(name.c_str());  // also records failed rolls
+		g_worldRolls.insert(a_formID);  // failed rolls are remembered without renaming
 		if (chosen) {
+			if (!ref->extraList) {
+				ref->extraList = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
+			}
+			ref->extraList->SetOverrideName(name.c_str());
 			REX::INFO("placed world hat {:08X} rolled {}", a_formID, chosen->effect.id);
 			StopEffects(ref);
 			Apply(ref, *chosen, false);
@@ -457,35 +485,42 @@ namespace
 			if (!armor || !IsVanityHat(*armor)) {
 				continue;
 			}
+			auto& seen = g_vendorSeen[{ a_containerID, armor->GetFormID() }];
+			std::uint32_t unnamed = 0;
 			for (auto stack = item.stackData.get(); stack; stack = stack->nextStack.get()) {
+				if (!stack->extra || !stack->extra->HasType<RE::ExtraTextDisplayData>()) {
+					unnamed += stack->GetCount();
+				}
+			}
+			std::uint32_t fresh = unnamed > seen ? unnamed - seen : 0;
+			for (auto stack = item.stackData.get(); stack && fresh; stack = stack->nextStack.get()) {
 				if (stack->extra && stack->extra->HasType<RE::ExtraTextDisplayData>()) {
 					continue;
 				}
-				const char* current = item.GetDisplayFullName(stack->extra.get());
-				std::string name = current && *current ? current : ArmorName(armor);
-				if (name.empty()) {
+				const auto count = stack->GetCount();
+				fresh -= std::min(fresh, count);
+				++rolled;
+				if (Roll() >= g_vendorChance) {
 					continue;
 				}
-
-				const Loaded* chosen = nullptr;
-				if (Roll() < g_vendorChance) {
-					if (const auto effect = Core::Pick(g_effects, Roll())) {
-						chosen = FindLoadedByID(effect->id);
-						name = Core::ApplyPrefix(name, effect);
-					}
+				const auto effect = Core::Pick(g_effects, Roll());
+				const char* current = item.GetDisplayFullName(stack->extra.get());
+				std::string name = current && *current ? current : ArmorName(armor);
+				if (!effect || name.empty()) {
+					continue;
 				}
+				name = Core::ApplyPrefix(name, effect);
 				if (!stack->extra) {
 					stack->extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
 				}
-				stack->extra->SetOverrideName(name.c_str());  // records no-effect rolls too
-				++rolled;
-				if (chosen) {
-					REX::INFO("vendor stock {:08X} rolled {}", a_containerID, chosen->effect.id);
-				}
+				stack->extra->SetOverrideName(name.c_str());
+				unnamed -= std::min(unnamed, count);
+				REX::INFO("vendor stock {:08X} rolled {}", a_containerID, effect->id);
 			}
+			seen = unnamed;
 		}
 		if (rolled) {
-			REX::INFO("processed {} vanity-hat stock stacks in vendor container {:08X}", rolled, a_containerID);
+			REX::INFO("rolled {} new vanity-hat stock stacks in vendor container {:08X}", rolled, a_containerID);
 		}
 	}
 
@@ -533,71 +568,167 @@ namespace
 		});
 	}
 
-	void SaveNPCData(const F4SE::SerializationInterface* a_intfc)
+	struct SavedVendor
 	{
-		if (!a_intfc || !a_intfc->OpenRecord(kNPCRecord, kNPCRecordVersion)) {
-			return;
-		}
-		const auto count = static_cast<std::uint32_t>(g_npcRolls.size());
-		if (!a_intfc->WriteRecordData(count)) {
-			return;
-		}
-		for (const auto& [actorID, effectID] : g_npcRolls) {
-			SavedNPCRoll saved{};
-			saved.actorID = actorID;
-			const auto copyLength = std::min(effectID.size(), kSavedEffectIDLength - 1);
-			std::copy_n(effectID.data(), copyLength, saved.effectID);
-			if (!a_intfc->WriteRecordData(saved)) {
-				REX::WARN("failed to write NPC roll {:08X}", actorID);
-				return;
-			}
-		}
-	}
+		std::uint32_t container, armor, count;
+	};
 
-	void LoadNPCData(const F4SE::SerializationInterface* a_intfc)
+	void SaveData(const F4SE::SerializationInterface* a_intfc)
 	{
 		if (!a_intfc) {
 			return;
 		}
-		std::map<std::uint32_t, std::string> loadedRolls;
+		if (a_intfc->OpenRecord(kNPCRecord, kNPCRecordVersion)) {
+			a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_npcRolls.size()));
+			for (const auto& [actorID, effectID] : g_npcRolls) {
+				SavedNPCRoll saved{};
+				saved.actorID = actorID;
+				saved.baseID = g_npcBases[actorID];
+				std::copy_n(effectID.data(), std::min(effectID.size(), kSavedEffectIDLength - 1), saved.effectID);
+				a_intfc->WriteRecordData(saved);
+			}
+		}
+		if (a_intfc->OpenRecord(kWorldRecord, 1)) {
+			for (const auto id : g_worldRolls) {
+				a_intfc->WriteRecordData(id);
+			}
+		}
+		if (a_intfc->OpenRecord(kVendorRecord, 1)) {
+			for (const auto& [key, count] : g_vendorSeen) {
+				a_intfc->WriteRecordData(SavedVendor{ key.first, key.second, count });
+			}
+		}
+	}
+
+	void RevertData(const F4SE::SerializationInterface*)
+	{
+		g_npcRolls.clear();
+		g_npcBases.clear();
+		g_worldRolls.clear();
+		g_vendorSeen.clear();
+	}
+
+	// Entries are kept even when the actor or reference is not in memory yet.
+	void LoadData(const F4SE::SerializationInterface* a_intfc)
+	{
+		if (!a_intfc) {
+			return;
+		}
+		RevertData(a_intfc);
 		std::uint32_t type = 0;
 		std::uint32_t version = 0;
 		std::uint32_t length = 0;
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
-			if (type != kNPCRecord || version != kNPCRecordVersion || length < sizeof(std::uint32_t)) {
-				continue;
-			}
-			std::uint32_t count = 0;
-			if (a_intfc->ReadRecordData(count) != sizeof(count)) {
-				REX::WARN("invalid NPC roll save record");
-				continue;
-			}
-			const auto maxCount = (length - static_cast<std::uint32_t>(sizeof(count))) / static_cast<std::uint32_t>(sizeof(SavedNPCRoll));
-			if (count > maxCount) {
-				REX::WARN("truncated NPC roll save record ({} entries, maximum {})", count, maxCount);
-				continue;
-			}
-			for (std::uint32_t i = 0; i < count; ++i) {
-				SavedNPCRoll saved{};
-				if (a_intfc->ReadRecordData(saved) != sizeof(saved)) {
-					REX::WARN("failed reading NPC roll record entry {}", i);
-					break;
-				}
-				const auto resolvedID = a_intfc->ResolveFormID(saved.actorID);
-				if (!resolvedID || !RE::TESForm::GetFormByID<RE::Actor>(*resolvedID)) {
+			if (type == kNPCRecord && (version == 1 || version == kNPCRecordVersion)) {
+				std::uint32_t count = 0;
+				if (a_intfc->ReadRecordData(count) != sizeof(count)) {
 					continue;
 				}
-				const auto effectEnd = std::find(std::begin(saved.effectID), std::end(saved.effectID), '\0');
-				loadedRolls[*resolvedID] = std::string{ saved.effectID, static_cast<std::size_t>(effectEnd - std::begin(saved.effectID)) };
+				for (std::uint32_t i = 0; i < count; ++i) {
+					SavedNPCRoll saved{};
+					if (a_intfc->ReadRecordData(saved.actorID) != sizeof(saved.actorID) ||
+						(version >= 2 && a_intfc->ReadRecordData(saved.baseID) != sizeof(saved.baseID)) ||
+						a_intfc->ReadRecordData(saved.effectID) != sizeof(saved.effectID)) {
+						REX::WARN("truncated NPC roll record");
+						break;
+					}
+					const auto actorID = a_intfc->ResolveFormID(saved.actorID);
+					if (!actorID) {
+						continue;  // its plugin was removed
+					}
+					saved.effectID[kSavedEffectIDLength - 1] = '\0';
+					g_npcRolls[*actorID] = saved.effectID;
+					if (saved.baseID) {
+						g_npcBases[*actorID] = a_intfc->ResolveFormID(saved.baseID).value_or(0);
+					}
+				}
+			} else if (type == kWorldRecord && version == 1) {
+				for (std::uint32_t i = 0; i < length / sizeof(std::uint32_t); ++i) {
+					std::uint32_t id = 0;
+					if (a_intfc->ReadRecordData(id) != sizeof(id)) {
+						break;
+					}
+					if (const auto resolved = a_intfc->ResolveFormID(id)) {
+						g_worldRolls.insert(*resolved);
+					}
+				}
+			} else if (type == kVendorRecord && version == 1) {
+				for (std::uint32_t i = 0; i < length / sizeof(SavedVendor); ++i) {
+					SavedVendor saved{};
+					if (a_intfc->ReadRecordData(saved) != sizeof(saved)) {
+						break;
+					}
+					const auto container = a_intfc->ResolveFormID(saved.container);
+					const auto armor = a_intfc->ResolveFormID(saved.armor);
+					if (container && armor) {
+						g_vendorSeen[{ *container, *armor }] = saved.count;
+					}
+				}
 			}
 		}
-		g_npcRolls = std::move(loadedRolls);
-		REX::INFO("restored {} one-time NPC hat rolls", g_npcRolls.size());
+		REX::INFO("restored {} NPC, {} world and {} vendor roll records", g_npcRolls.size(), g_worldRolls.size(), g_vendorSeen.size());
 	}
 
-	void RevertNPCData(const F4SE::SerializationInterface*)
+	// ---- Item value ------------------------------------------------------
+	// The bonus is computed from the saved item name, so it follows the hat
+	// through trades and save/load and never changes the shared base form.
+	thread_local int t_valueDepth = 0;  // one game function may call the other
+
+	std::int32_t AddBonus(std::int32_t a_value, RE::TESBoundObject* a_object, const RE::ExtraDataList* a_extra)
 	{
-		g_npcRolls.clear();
+		const auto armor = a_object ? a_object->As<RE::TESObjectARMO>() : nullptr;
+		if (!armor || !a_extra || !IsVanityHat(*armor)) {
+			return a_value;
+		}
+		const auto effect = Core::Match(g_effects, SavedName(a_extra));
+		return effect ? a_value + Core::ValueBonus(a_value, effect->valueTier, g_bonusMin, g_bonusMax, g_hatValueForMax) : a_value;
+	}
+
+	using StackValue_t = std::int32_t (*)(const RE::BGSInventoryItem*, std::uint32_t, bool);
+	using ObjectValue_t = std::int32_t (*)(RE::TESBoundObject*, RE::ExtraDataList&);
+	StackValue_t  g_stackValue = nullptr;
+	ObjectValue_t g_objectValue = nullptr;
+
+	std::int32_t StackValueHook(const RE::BGSInventoryItem* a_item, std::uint32_t a_stackID, bool a_scale)
+	{
+		++t_valueDepth;
+		auto value = g_stackValue(a_item, a_stackID, a_scale);
+		if (--t_valueDepth == 0 && a_item) {
+			if (const auto stack = a_item->GetStackByID(a_stackID)) {
+				value = AddBonus(value, a_item->object, stack->extra.get());
+			}
+		}
+		return value;
+	}
+
+	std::int32_t ObjectValueHook(RE::TESBoundObject* a_object, RE::ExtraDataList& a_extra)
+	{
+		++t_valueDepth;
+		auto value = g_objectValue(a_object, a_extra);
+		if (--t_valueDepth == 0) {
+			value = AddBonus(value, a_object, std::addressof(a_extra));
+		}
+		return value;
+	}
+
+	template <class T>
+	void Hook(std::uintptr_t a_address, T a_detour, T& a_original, const char* a_label)
+	{
+		const auto target = reinterpret_cast<void*>(a_address);
+		if (MH_CreateHook(target, reinterpret_cast<void*>(a_detour), reinterpret_cast<void**>(&a_original)) != MH_OK ||
+			MH_EnableHook(target) != MH_OK) {
+			REX::WARN("could not hook {}; some screens will show the base value", a_label);
+		}
+	}
+
+	void InstallValueHooks()
+	{
+		if (MH_Initialize() != MH_OK) {
+			REX::WARN("MinHook failed to start; item values are unchanged");
+			return;
+		}
+		Hook(REL::Relocation<std::uintptr_t>{ RE::ID::BGSInventoryItem::GetInventoryValue }.address(), &StackValueHook, g_stackValue, "stack value");
+		Hook(REL::Relocation<std::uintptr_t>{ RE::ID::BGSInventoryItemUtils::GetInventoryValue }.address(), &ObjectValueHook, g_objectValue, "object value");
 	}
 
 	class Events :
@@ -617,6 +748,14 @@ namespace
 			};
 			queueActor(a_event.newContainerFormID);
 			queueActor(a_event.oldContainerFormID);
+			// Hats the player sells count as already rolled, so they cannot be farmed.
+			// Queued before the scan below so the credit is applied first.
+			if (a_event.oldContainerFormID == kPlayerID && a_event.itemCount > 0 &&
+				g_vendorContainerIDs.contains(a_event.newContainerFormID)) {
+				const auto key = std::pair{ a_event.newContainerFormID, a_event.baseObjectFormID };
+				const auto count = static_cast<std::uint32_t>(a_event.itemCount);
+				F4SE::GetTaskInterface()->AddTask([key, count] { g_vendorSeen[key] += count; });
+			}
 			QueueVendorStock(a_event.newContainerFormID);
 			QueueVendorStock(a_event.oldContainerFormID);
 			return RE::BSEventNotifyControl::kContinue;
@@ -671,6 +810,7 @@ namespace
 			LoadConfig();
 			LoadVendorContainers();
 			CreateArtObjects();
+			InstallValueHooks();
 			RE::TESContainerChangedEvent::GetEventSource()->RegisterSink(&g_events);
 			RE::TESEquipEvent::GetEventSource()->RegisterSink(&g_events);
 			RE::TESObjectLoadedEvent::GetEventSource()->RegisterSink(&g_events);
@@ -690,9 +830,9 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 	F4SE::Init(a_f4se);
 	if (const auto* serialization = F4SE::GetSerializationInterface()) {
 		serialization->SetUniqueID(kSerializationID);
-		serialization->SetSaveCallback(SaveNPCData);
-		serialization->SetLoadCallback(LoadNPCData);
-		serialization->SetRevertCallback(RevertNPCData);
+		serialization->SetSaveCallback(SaveData);
+		serialization->SetLoadCallback(LoadData);
+		serialization->SetRevertCallback(RevertData);
 	} else {
 		REX::WARN("serialization interface unavailable; NPC rolls will not persist between saves");
 	}

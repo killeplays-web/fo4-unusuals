@@ -16,6 +16,7 @@ namespace Core
 	{
 		std::string id, prefix, mesh, node;
 		float       weight{ 1.0F };
+		float       valueTier{ 0.5F };  // 0 = plainest effect, 1 = best
 	};
 
 	inline std::string Trim(std::string_view a_text)
@@ -94,6 +95,16 @@ namespace Core
 			return a_effect->prefix + " " + std::string(a_name);
 		}
 		return std::string(a_name);
+	}
+
+	// Caps added to a hat with an effect. The hat's own value and the effect's
+	// tier each decide half of the distance between a_min and a_max.
+	inline std::int32_t ValueBonus(std::int32_t a_hatValue, float a_tier, std::int32_t a_min, std::int32_t a_max, float a_hatValueForMax)
+	{
+		const auto unit = [](float v) { return v > 0.0F ? (v < 1.0F ? v : 1.0F) : 0.0F; };
+		const float hat = a_hatValueForMax > 0.0F ? unit(static_cast<float>(a_hatValue) / a_hatValueForMax) : 0.0F;
+		const float share = 0.5F * hat + 0.5F * unit(a_tier);
+		return a_min + static_cast<std::int32_t>(static_cast<float>(a_max - a_min) * share + 0.5F);
 	}
 
 	// Finds which effect a saved item name belongs to (longest prefix wins).

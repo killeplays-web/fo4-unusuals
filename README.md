@@ -1,4 +1,10 @@
-# FO4 Unusuals 0.2.1 (source update)
+# FO4 Unusuals 0.3.0
+
+## Value bonus
+
+A hat with an effect is worth its normal value plus `bonus_min` to `bonus_max` caps (2500-5000 by default). Set `value_tier` (0-1) in an effect INI; dropped NIFs use 0.5. Renaming the hat so the effect prefix is gone removes the bonus. Barter prices also depend on your character's barter stats.
+
+Licensed under GPL-3.0 (see `LICENSE`), as is CommonLibF4.
 
 Fallout 4 Anniversary Edition runtime 1.11.240, F4SE 0.7.9, and Address Library.
 
