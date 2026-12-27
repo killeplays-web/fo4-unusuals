@@ -1,4 +1,4 @@
-# FO4 Unusuals 0.3.1
+# FO4 Unusuals 0.3.2
 
 ## Value bonus
 
@@ -40,6 +40,14 @@ Restart the game. The file name automatically becomes the effect prefix; for exa
 
 The NIF itself must already be installed at that path, and its material/texture dependencies must be present in Fallout 4 or another installed mod. Existing INI definitions remain available for bundled presets that point at vanilla or separately installed meshes.
 
+## 0.3.2 — inventory deadlock fix
+
+- Engine events only enqueue reference IDs and sale counts in a private, deduplicated queue. They no longer enter the F4SE task queue while holding an inventory lock.
+- One permanent F4SE task drains a bounded batch, at most 24 references per 16 ms with a cooperative 2 ms budget. Busy form-map or inventory locks defer work without spending a roll or clearing an effect.
+- Player reads and NPC/vendor writes use native non-blocking locks. References are resolved and pinned per attempt; scene-graph changes occur outside inventory locks.
+- The queue is paused/reset across save transitions and stale retries are rejected. Existing NPC, world and vendor serialization records and the `LHAT` ID are unchanged.
+- Regression tests cover contention, release-after-success, deduplication, concurrent producers, credit preservation and stale work rejection.
+
 ## Rolling behavior
 
 - Each NPC gets exactly one roll, the first time they are detected wearing an unnamed vanity hat. Only that hat can receive the effect. Changing hats or reloading cells does not reroll them.
@@ -63,3 +71,4 @@ The source archive is not a compiled Windows DLL. The GitHub Actions workflow bu
 ### Build compatibility correction (0.2.1)
 
 The source uses `std::uint32_t` for Fallout 4 form IDs. The pinned CommonLibF4 revision does not expose the Skyrim-style `RE::FormID` alias. Armor display names are read through the `RE::TESFullName` component, which is the CommonLibF4 API for item names. These corrections preserve the serialized NPC-roll record layout and the existing `LHAT` serialization ID.
+
