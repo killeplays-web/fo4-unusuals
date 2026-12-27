@@ -1,5 +1,6 @@
 #include "../src/Core.h"
 #include "../src/WorkQueue.h"
+#include <bit>
 #include <thread>
 #include <limits>
 #include <cstdio>
@@ -117,6 +118,104 @@ void TestWorkQueue()
 	CHECK(q.Take(10).empty());
 }
 
+void TestHats()
+{
+	const Core::Effect effect{ "fire", "Burning Flames", "", "HEAD", 1 };
+	const std::vector<Core::Effect> effects{ effect, { "small", "Burning", "", "HEAD", 1 } };
+	const auto name = Core::ApplyPrefix("Bowler Hat", &effect);
+	CHECK(name == "* Burning Flames Bowler Hat");
+	CHECK(Core::Match(effects, name) == &effects.front());
+	CHECK(Core::Match(effects, "Burning Flames Bowler Hat") == &effects.front());
+	CHECK(Core::Match(effects, "* Bowler Hat") == nullptr);
+	CHECK(Core::Match(effects, "** Burning Flames Bowler Hat") == nullptr);
+
+	// Exhaust every outcome through eight units including the all-winners
+	// and no-winners cases. Model a single native split per successful draw.
+	for (unsigned count = 1; count <= 8; ++count) {
+		for (unsigned mask = 0; mask < (1u << count); ++mask) {
+			unsigned budget = 32, draws = 0, remaining = count, equipped = 0;
+			std::vector<std::string> winners;
+			const auto result = Core::RollUnits(count, 0, budget, 0.5F,
+				[&] { return (mask & (1u << draws++)) ? 0.25F : 0.75F; },
+				[&](bool first) {
+					CHECK(remaining > 0);
+					CHECK(first == (draws == 1));
+					--remaining;
+					equipped += first ? 1u : 0u;
+					winners.push_back(name);
+					return true;
+				});
+			CHECK(draws == count && result.attempted == count && !result.writeFailed);
+			CHECK(equipped == (mask & 1u));
+			CHECK(result.won == winners.size() && result.won + remaining == count);
+			CHECK(result.won == static_cast<unsigned>(std::popcount(mask)));
+			const auto repeat = Core::RollUnits(remaining, remaining, budget, 1.0F,
+				[] { return 0.0F; }, [](bool) { return true; });
+			CHECK(repeat.attempted == 0);
+		}
+	}
+	// A large stack resumes after its first slice with only misses outstanding.
+	unsigned budget = 32, draws = 0;
+	const auto coin = [&] { return (draws++ % 2) ? 0.1F : 0.9F; };
+	const auto spare = [](bool first) { CHECK(!first); return true; };
+	const auto first = Core::RollUnits(50, 0, budget, 0.5F, coin, spare);
+	CHECK(!budget && first.won == 16);
+	budget = 32;
+	const auto second = Core::RollUnits(50 - first.won, first.attempted - first.won, budget, 0.5F, coin, spare);
+	CHECK(second.won == 9 && draws == 50);
+	const auto failed = Core::RollUnits(3, 0, budget, 1.0F, coin, [](bool) { return false; });
+	CHECK(failed.writeFailed && failed.attempted == 1 && failed.won == 0);
+
+	Core::Stock stock;
+	const Core::StackKey a{ 100, 10, 1 }, b{ 100, 10, 2 };
+	stock.plain[a] = 3;
+	stock.ObserveRestock({ { 7, 11 } });
+	auto restored = stock;
+	restored.ObserveRestock({ { 7, 11 } });
+	CHECK(restored.plain[a] == 3 && !restored.plain.contains(b));
+	CHECK(Core::Consume(restored.plain[a], 1) == 1);
+	CHECK(Core::Consume(restored.plain[a], 4) == 2);
+	CHECK(Core::Consume(restored.plain[a], 4) == 0);
+	stock.ObserveRestock({ { 7, 13 } });
+	CHECK(stock.plain.empty());
+}
+
+void TestVisualRetry()
+{
+	using Q = Core::WorkQueue;
+	using namespace std::chrono_literals;
+	auto now = Q::Clock::time_point{};
+	Q queue;
+	queue.Resume();
+	queue.Enqueue(77, Q::kRefresh | Q::kWorld, 125, 4);
+	auto work = queue.Take(1, now).at(0);
+	for (unsigned i = 1; i <= Q::kMaxVisualChecks; ++i) {
+		CHECK(queue.CheckLater(work, now));
+		CHECK(queue.Take(1, now + 99ms).empty());
+		now += 1s;
+		work = queue.Take(1, now).at(0);
+		CHECK(work.id == 77 && work.flags == (Q::kVisual | Q::kWorld));
+		CHECK(work.visualCheck == i && work.sales.empty());
+	}
+	CHECK(!queue.CheckLater(work, now));
+	CHECK(queue.Take(1, now + 30s).empty());
+
+	queue.Enqueue(88);
+	work = queue.Take(1, now).at(0);
+	CHECK(queue.CheckLater(work, now));
+	queue.Enqueue(88); // changing hats cancels the old visual check
+	auto fresh = queue.Take(1, now).at(0);
+	CHECK(fresh.flags == Q::kRefresh && !fresh.visualCheck);
+	CHECK(queue.Take(1, now + 1s).empty());
+	CHECK(queue.CheckLater(fresh, now, true)); // missing initial inventory
+	auto waiting = queue.Take(1, now + 1s).at(0);
+	CHECK(waiting.flags == Q::kRefresh && waiting.visualCheck == 1);
+	CHECK(queue.CheckLater(waiting, now));
+	queue.Reset();
+	queue.Resume();
+	CHECK(queue.Take(1, now + 5s).empty());
+}
+
 int main()
 {
 	std::istringstream in("\xEF\xBB\xBF[effect]\r\n; note\r\n prefix = Burning Flames \r\nweight=2\r\nbad=x\r\n");
@@ -141,6 +240,8 @@ int main()
 	CHECK(Core::ValueBonus(100, 0.5F, 2500, 5000, 200) == 3750);
 
 	TestWorkQueue();
+	TestVisualRetry();
+	TestHats();
 
 	std::printf(failures ? "tests failed\n" : "all tests passed\n");
 	return failures != 0;

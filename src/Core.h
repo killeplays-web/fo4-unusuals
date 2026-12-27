@@ -1,5 +1,7 @@
 #pragma once
 // Pure logic with no game dependencies, so it can be tested on any machine.
+#include <algorithm>
+#include <compare>
 #include <cstdint>
 #include <cstdlib>
 #include <istream>
@@ -92,7 +94,7 @@ namespace Core
 	inline std::string ApplyPrefix(std::string_view a_name, const Effect* a_effect)
 	{
 		if (a_effect && !a_effect->prefix.empty()) {
-			return a_effect->prefix + " " + std::string(a_name);
+			return "* " + a_effect->prefix + " " + std::string(a_name);
 		}
 		return std::string(a_name);
 	}
@@ -110,6 +112,10 @@ namespace Core
 	// Finds which effect a saved item name belongs to (longest prefix wins).
 	inline const Effect* Match(const std::vector<Effect>& a_effects, std::string_view a_name)
 	{
+		// Keep names written by 0.3.x readable without renaming existing saves.
+		if (a_name.starts_with("* ")) {
+			a_name.remove_prefix(2);
+		}
 		const Effect* best = nullptr;
 		for (const auto& effect : a_effects) {
 			const auto size = effect.prefix.size();
@@ -119,5 +125,68 @@ namespace Core
 			}
 		}
 		return best;
+	}
+
+	// A game's native unique ID, when present, belongs to its own stack.
+	// Truly identical untagged units share a count within the same owner.
+	struct StackKey
+	{
+		std::uint32_t armor{}, base{}, unique{};
+		auto operator<=>(const StackKey&) const = default;
+	};
+	using Counts = std::map<StackKey, std::uint32_t>;
+	using Totals = std::map<std::uint32_t, std::uint32_t>;
+
+	struct Stock
+	{
+		Counts plain;
+		Totals resetDays;
+
+		void ObserveRestock(const Totals& days)
+		{
+			for (const auto& [faction, day] : days) {
+				const auto prev = resetDays.find(faction);
+				if (prev != resetDays.end() && prev->second != day) {
+					plain.clear();
+					break;
+				}
+			}
+			resetDays = days;
+		}
+	};
+
+	// Consume each saved miss or sale at most once across all matching stacks.
+	inline std::uint32_t Consume(std::uint32_t& credit, std::uint32_t count)
+	{
+		const auto used = std::min(credit, count);
+		credit -= used;
+		return used;
+	}
+
+	struct UnitResult
+	{
+		std::uint32_t attempted{}, won{};
+		bool writeFailed{};
+	};
+
+	// Unit zero represents the equipped copy when a stack is worn. Only a
+	// winning unit may split. A miss leaves all unprocessed units untouched.
+	template <class Random, class Write>
+	UnitResult RollUnits(std::uint32_t count, std::uint32_t known, std::uint32_t& budget,
+		float chance, Random&& random, Write&& write)
+	{
+		UnitResult result;
+		for (auto i = known; i < count && budget; ++i) {
+			--budget;
+			++result.attempted;
+			if (random() < chance) {
+				if (!write(i == 0)) {
+					result.writeFailed = true;
+					break;
+				}
+				++result.won;
+			}
+		}
+		return result;
 	}
 }

@@ -1,4 +1,6 @@
-# FO4 Unusuals 0.3.2
+# FO4 Unusuals 0.4.0
+
+Each eligible NPC or merchant hat gets its own chance at a particle effect. A winning bowler can become `* Burning Flames Bowler Hat` when the Burning Flames effect is installed. Existing names without the star still work.
 
 ## Value bonus
 
@@ -40,35 +42,21 @@ Restart the game. The file name automatically becomes the effect prefix; for exa
 
 The NIF itself must already be installed at that path, and its material/texture dependencies must be present in Fallout 4 or another installed mod. Existing INI definitions remain available for bundled presets that point at vanilla or separately installed meshes.
 
-## 0.3.2 — inventory deadlock fix
+## How rolls work
 
-- Engine events only enqueue reference IDs and sale counts in a private, deduplicated queue. They no longer enter the F4SE task queue while holding an inventory lock.
-- One permanent F4SE task drains a bounded batch, at most 24 references per 16 ms with a cooperative 2 ms budget. Busy form-map, inventory or effects-list locks defer work without spending a roll or clearing an effect.
-- Player reads and NPC/vendor writes use native non-blocking locks. References are resolved and pinned per attempt; scene-graph changes occur outside inventory locks. Existing effect handles are compared without resolving references under the effects-list lock.
-- The queue is paused/reset across save transitions and stale retries are rejected. Existing NPC, world and vendor serialization records and the `LHAT` ID are unchanged.
-- Regression tests cover contention, release-after-success, deduplication, concurrent producers, credit preservation and stale work rejection.
+- NPCs roll each eligible item in their inventory, including unworn hats. By default the chance is 10% per hat. Three copies can produce zero, one, two or three winners. Each winner receives an independent effect selection.
+- The game splits a winning item into a single copy before naming it. The worn copy rolls first on a fresh equipped stack. A winning spare stays unequipped. Only the worn hat shows particles on an actor.
+- Merchants use the same rules in their linked stock containers. The plugin checks faction reset dates so replacement stock can roll even when its total quantity stays the same. Player sales are credited against new stock. Ordinary storage and the player's own inventory do not roll.
+- Hats must use the top or long hair slot, exclude the body slot and be within the configured base armor rating. Existing display-name data is protected. Placed world hats keep their separate one-time reference roll. Dropped hats display any existing effect.
+- The F4SE co-save stores plain item counts by owner, armor and native unique ID where available. Anonymous copies of the same armor share a count. The game may make them indistinguishable after a transfer or a same-count replacement without an observed reset. Old vendor counts migrate on first scan. A legacy NPC miss protects one currently worn plain hat if present. Earlier saves did not identify that hat.
+- New names start with an asterisk and a space. Both old and new names use the longest matching installed effect prefix for particles and value. Removing that prefix removes the effect on refresh.
 
-## Rolling behavior
+## Visual checks and performance
 
-- Each NPC gets exactly one roll, the first time they are detected wearing an unnamed vanity hat. Only that hat can receive the effect. Changing hats or reloading cells does not reroll them.
-- NPC results, including a failed chance roll, are written through F4SE serialization into the save. The visual follows the effect in the hat's name, whoever wears it.
-- At new game/save load, the plugin scans actors currently present in Fallout 4's process lists. Other NPCs are processed when they load, equip an item, or receive/lose inventory items. NPCs in unloaded cells are processed the next time they load or equip something.
-- The player never rolls or renames hats, but an effect hat shows its visual while the player wears it. Ordinary containers are not rolled.
-- Game/plugin-placed world hat references receive their own one-time chance roll. Both successful and failed rolls are marked on the reference and survive save/load. Dropped hats (`FFxxxxxx`) show the effect they already have but never roll.
-- Vendor stock is processed only through merchant-container references linked from vendor factions (`VENC`). The plugin scans these stock containers when a barter menu opens, when a stock container loads or changes, and after loading/new game. Each eligible stock stack receives one chance roll, with successful and failed results marked on that stack so existing stock does not reroll. Ordinary containers and player-owned storage are not included.
-- `chance` controls NPC wear and placed-world rolls. `vendor_stock_chance` controls vendor stock separately; `-1` (the default) inherits `chance`. `max_armor_rating` filters eligible headgear in all three paths.
+Events enqueue IDs. A permanent F4SE task uses non-blocking inventory locks and processes at most 24 requests per pump with a cooperative 2 ms budget. Large inventories process up to 32 rolls per visit. After a successful inventory pass, particle checks read the current equipped item again. They do not roll or split items. Missing 3D, missing attachment nodes and deferred art loading trigger up to eight follow-up checks over about 4.7 seconds. A matching effect already loading is left alone. Save transitions discard queued checks.
 
-## First test
+## In-game check
 
-Use a separate save. Set `chance=1` and `vendor_stock_chance=1` in `Data\F4SE\Plugins\fo4-unusuals\settings.ini`. Verify a qualifying hat on an NPC, a placed hat in the world, and a hat in vendor stock. Then wear and drop an effect hat: the visual should show both times. Also give a companion two plain hats: at most one should gain an effect. Set the chance values back afterward.
+On a separate save, set both chance settings to 1 and restart through F4SE. Give a new NPC three plain eligible hats, equip one and inspect the spares. All three should receive independent names with the total quantity unchanged. Change the worn hat, reopen barter and reload the save. Check the log for the number rolled and a model-ready message. Restore your preferred chance settings before continuing your usual save.
 
-Log: `Documents\My Games\Fallout4\F4SE\fo4-unusuals.log`.
-
-## Not included
-
-The source archive is not a compiled Windows DLL. The GitHub Actions workflow builds the plugin on Windows. The separate effects-pack archive is data-only and requires the updated 0.2.1 DLL for NPC, world, and vendor-stock rolls plus loose-NIF auto-discovery. The vanilla particle meshes and textures are not redistributed.
-
-### Build compatibility correction (0.2.1)
-
-The source uses `std::uint32_t` for Fallout 4 form IDs. The pinned CommonLibF4 revision does not expose the Skyrim-style `RE::FormID` alias. Armor display names are read through the `RE::TESFullName` component, which is the CommonLibF4 API for item names. These corrections preserve the serialized NPC-roll record layout and the existing `LHAT` serialization ID.
-
+The log is in `Documents\My Games\Fallout4\F4SE\fo4-unusuals.log`.

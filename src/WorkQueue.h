@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -21,8 +22,12 @@ namespace Core
 			kRefresh = 1,
 			kWorld = 2,
 			kScanActors = 4,
-			kScanVendors = 8
+			kScanVendors = 8,
+			kVisual = 16
 		};
+
+		using Clock = std::chrono::steady_clock;
+		static constexpr unsigned kMaxVisualChecks = 8;
 
 		struct Request
 		{
@@ -30,6 +35,7 @@ namespace Core
 			unsigned flags{};
 			std::uint64_t generation{};
 			std::map<std::uint32_t, std::uint32_t> sales;
+			unsigned visualCheck{};
 		};
 
 		static std::uint32_t AddCount(std::uint32_t a, std::uint32_t b)
@@ -46,7 +52,9 @@ namespace Core
 				return;
 			}
 			std::lock_guard lock{ mutex_ };
+			delayed_.erase(id);
 			auto& request = GetOrInsert(id);
+			request.visualCheck = 0;
 			request.flags |= flags;
 			if (soldArmor && count) {
 				request.sales[soldArmor] = AddCount(request.sales[soldArmor], count);
@@ -58,16 +66,45 @@ namespace Core
 		{
 			std::lock_guard lock{ mutex_ };
 			if (id && !paused_ && generation == generation_) {
-				GetOrInsert(id).flags |= kRefresh;
+				delayed_.erase(id);
+				auto& request = GetOrInsert(id);
+				request.flags |= kRefresh;
+				request.visualCheck = 0;
 			}
 		}
 
-		std::vector<Request> Take(std::size_t limit)
+		// Only IDs cross frames. A fresh event supersedes an old visual check.
+		bool CheckLater(const Request& work, Clock::time_point now = Clock::now(), bool awaitInventory = false)
+		{
+			std::lock_guard lock{ mutex_ };
+			if (paused_ || work.generation != generation_ || pending_.contains(work.id)) {
+				return true;
+			}
+			if (work.visualCheck >= kMaxVisualChecks) {
+				return false;
+			}
+			const unsigned shift = work.visualCheck < 3 ? work.visualCheck : 3;
+			delayed_[work.id] = { now + std::chrono::milliseconds(100u << shift),
+				work.visualCheck + 1, (work.flags & kWorld) | (awaitInventory ? kRefresh : kVisual) };
+			return true;
+		}
+
+		std::vector<Request> Take(std::size_t limit, Clock::time_point now = Clock::now())
 		{
 			std::vector<Request> batch;
 			std::lock_guard lock{ mutex_ };
 			if (paused_) {
 				return batch;
+			}
+			for (auto it = delayed_.begin(); it != delayed_.end();) {
+				if (it->second.due > now) {
+					++it;
+					continue;
+				}
+				auto& request = GetOrInsert(it->first);
+				request.flags = it->second.flags;
+				request.visualCheck = it->second.attempt;
+				it = delayed_.erase(it);
 			}
 			batch.reserve(limit < order_.size() ? limit : order_.size());
 			while (!order_.empty() && batch.size() < limit) {
@@ -89,6 +126,9 @@ namespace Core
 				return;
 			}
 			auto& pending = GetOrInsert(request.id);
+			if (!pending.flags) {
+				pending.visualCheck = request.visualCheck;
+			}
 			pending.flags |= request.flags;
 			for (const auto& [armor, count] : request.sales) {
 				pending.sales[armor] = AddCount(pending.sales[armor], count);
@@ -109,6 +149,7 @@ namespace Core
 			++generation_;
 			paused_ = true;
 			pending_.clear();
+			delayed_.clear();
 			order_.clear();
 		}
 
@@ -128,6 +169,12 @@ namespace Core
 			return it->second;
 		}
 
+		struct Delayed
+		{
+			Clock::time_point due;
+			unsigned attempt, flags;
+		};
+		std::map<std::uint32_t, Delayed> delayed_;
 		mutable std::mutex mutex_;
 		std::deque<std::uint32_t> order_;
 		std::map<std::uint32_t, Request> pending_;

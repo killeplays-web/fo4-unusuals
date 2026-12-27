@@ -1,5 +1,7 @@
 #include <F4SE/F4SE.h>
 #include <RE/Fallout.h>
+#include <RE/C/CHANGE_TYPES.h>
+#include <RE/E/ExtraUniqueID.h>
 #include <RE/M/MenuOpenCloseEvent.h>
 #include <RE/U/UI.h>
 #include <MinHook.h>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <random>
 #include <unordered_set>
 #include <string>
@@ -35,6 +38,8 @@ namespace
 	constexpr std::uint32_t kNPCRecordVersion = 2;
 	constexpr std::uint32_t kWorldRecord = 0x57524C44;      // WRLD
 	constexpr std::uint32_t kVendorRecord = 0x56454E44;     // VEND
+	constexpr std::uint32_t kStockRecord = 0x53544F4B;       // STOK
+	constexpr std::uint32_t kResetRecord = 0x52534554;       // RSET
 	constexpr std::size_t   kSavedEffectIDLength = 128;
 
 	const std::filesystem::path kRoot{ "Data/F4SE/Plugins/fo4-unusuals" };
@@ -67,6 +72,8 @@ namespace
 	// mutex separate from the event queue and never call engine APIs under it.
 	struct RollState
 	{
+		std::map<std::uint32_t, Core::Stock> stock;
+		// Retain unvisited legacy records until the owner can be reconciled.
 		std::map<std::uint32_t, std::string> npcRolls;
 		std::map<std::uint32_t, std::uint32_t> npcBases;
 		std::unordered_set<std::uint32_t> worldRolls;
@@ -84,7 +91,7 @@ namespace
 	std::int32_t g_bonusMin = 2500;
 	std::int32_t g_bonusMax = 5000;
 	float        g_hatValueForMax = 200.0F;
-	std::unordered_set<std::uint32_t>     g_vendorContainerIDs;
+	std::map<std::uint32_t, std::vector<RE::TESFaction*>> g_merchants;
 	float                              g_chance = 0.1F;
 	float                              g_vendorChance = 0.1F;
 	float                              g_maxRating = 0.0F;
@@ -207,17 +214,17 @@ namespace
 	// storage) are never treated as stock.
 	void LoadVendorContainers()
 	{
-		g_vendorContainerIDs.clear();
+		g_merchants.clear();
 		const auto dataHandler = RE::TESDataHandler::GetSingleton();
 		if (!dataHandler) {
 			return;
 		}
 		for (const auto faction : dataHandler->GetFormArray<RE::TESFaction>()) {
 			if (faction && (faction->data.flags & kFactionVendorFlag) != 0 && faction->vendorData.merchantContainer) {
-				g_vendorContainerIDs.insert(faction->vendorData.merchantContainer->GetFormID());
+				g_merchants[faction->vendorData.merchantContainer->GetFormID()].push_back(faction);
 			}
 		}
-		REX::INFO("found {} vendor merchant containers", g_vendorContainerIDs.size());
+		REX::INFO("found {} vendor merchant containers", g_merchants.size());
 	}
 
 	// Art objects let Fallout 4 run the particle controllers in the NIF itself.
@@ -314,6 +321,7 @@ namespace
 	{
 		kBusy,
 		kNone,
+		kPending,
 		kKept
 	};
 
@@ -334,7 +342,7 @@ namespace
 		if (!effectsLock) {
 			return EffectScan::kBusy;
 		}
-		bool kept = false;
+		EffectScan kept = EffectScan::kNone;
 		for (const auto& temp : lists->magicEffects) {
 			const auto effect = temp ? temp->As<RE::ModelReferenceEffect>() : nullptr;
 			if (!effect || effect->finished || effect->target != target) {
@@ -343,14 +351,14 @@ namespace
 			const bool ours = std::any_of(g_loaded.begin(), g_loaded.end(),
 				[effect](const Loaded& loaded) { return loaded.art && loaded.art == effect->artObject; });
 			if (ours) {
-				if (!kept && a_keep && effect->artObject == a_keep) {
-					kept = true;
+				if (kept == EffectScan::kNone && a_keep && effect->artObject == a_keep) {
+					kept = effect->artObject3D ? EffectScan::kKept : EffectScan::kPending;
 				} else {
 					effect->finished = true;
 				}
 			}
 		}
-		return kept ? EffectScan::kKept : EffectScan::kNone;
+		return kept;
 	}
 
 	bool ClearEffects(RE::TESObjectREFR* ref)
@@ -358,132 +366,358 @@ namespace
 		return StopEffects(ref) != EffectScan::kBusy;
 	}
 
-	bool Apply(RE::TESObjectREFR* a_ref, const Loaded& a_loaded, bool a_worn)
+	bool CheckVisual(const Request& request, const Loaded& loaded, const char* reason)
 	{
-		const auto root = a_ref->Get3D();
-		if (!root || !a_loaded.art) {
-			return true;
+		if (!g_work.CheckLater(request)) {
+			REX::WARN("visual {:08X} {} still unavailable after {} checks ({})",
+				request.id, loaded.effect.id, request.visualCheck, reason);
 		}
-		const auto scan = StopEffects(a_ref, a_loaded.art);
+		return true;
+	}
+
+	bool Apply(RE::TESObjectREFR* ref, const Loaded& loaded, bool worn, const Request& request)
+	{
+		if (!loaded.art) {
+			REX::WARN("no art object for {}", loaded.effect.id);
+			return ClearEffects(ref);
+		}
+		const auto scan = StopEffects(ref, loaded.art);
 		if (scan == EffectScan::kBusy) {
 			return false;
 		}
 		if (scan == EffectScan::kKept) {
+			if (request.visualCheck) {
+				REX::INFO("visual {:08X} {} model ready on check {}", request.id, loaded.effect.id, request.visualCheck);
+			}
 			return true;
 		}
-		RE::NiAVObject* node = nullptr;
-		if (a_worn) {
-			const auto& wanted = a_loaded.effect.node;
-			node = root->GetObjectByName(RE::BSFixedString(wanted.empty() ? "HEAD" : wanted.c_str()));
+		if (scan == EffectScan::kPending) {
+			return CheckVisual(request, loaded, "model loading");
 		}
-		a_ref->ApplyArtObject(a_loaded.art, -1.0F, nullptr, false, false, node);
+		const auto root = worn ? ref->Get3D(false) : ref->Get3D();
+		if (!root) {
+			return CheckVisual(request, loaded, "3D missing");
+		}
+		RE::NiAVObject* node = nullptr;
+		if (worn) {
+			const auto& wanted = loaded.effect.node;
+			node = root->GetObjectByName(RE::BSFixedString(wanted.empty() ? "HEAD" : wanted.c_str()));
+			if (!node) {
+				return CheckVisual(request, loaded, "attachment node missing");
+			}
+		}
+		// On AE, a rejected initialization can destroy the returned object.
+		// Verify via ProcessLists on a later pump, never dereference the return.
+		if (request.visualCheck >= Core::WorkQueue::kMaxVisualChecks) {
+			REX::WARN("visual {:08X} {} was not registered", request.id, loaded.effect.id);
+			return true;
+		}
+		ref->ApplyArtObject(loaded.art, -1.0F, nullptr, false, false, node);
+		return CheckVisual(request, loaded, "registration");
+	}
+
+	using Stack = RE::BGSInventoryItem::Stack;
+
+	struct ExactStack final : RE::BGSInventoryItem::StackDataCompareFunctor
+	{
+		explicit ExactStack(Stack* source) : target(source) {}
+		bool CompareData(const Stack& candidate) override { return &candidate == target; }
+		bool UseDefaultStackIfNoMatch() const override { return false; }
+		Stack* target;
+	};
+
+	struct NameOne final : RE::BGSInventoryItem::StackDataWriteFunctor
+	{
+		NameOne(const std::string& value, bool equip, bool spare) : name(value), splitSpare(spare)
+		{
+			shouldSplitStacks = true;
+			transferEquippedToSplitStack = equip;
+		}
+
+		void WriteDataImpl(RE::TESBoundObject&, Stack& one) override
+		{
+			// AE copies the original flags before applying the transfer mask.
+			// A spare split from a worn stack must not become a second worn hat.
+			if (one.GetCount() != 1) {
+				return;
+			}
+			if (splitSpare) {
+				one.flags.reset(Stack::Flag::kSlotMask, Stack::Flag::kInvShouldEquip);
+			}
+			if (!one.extra) {
+				one.extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
+			}
+			one.extra->SetOverrideName(name.c_str());
+			wrote = SavedName(one.extra.get()) == name;
+		}
+
+		const std::string& name;
+		bool splitSpare;
+		bool wrote{};
+	};
+
+	struct HatStack
+	{
+		RE::BGSInventoryItem* item;
+		Stack* source;
+		Core::StackKey key;
+		std::uint32_t count;
+		std::uint32_t known{};
+	};
+
+	// Only used under the inventory write lock. The native per-item API splits
+	// exactly one copy and inserts it after the source. Manual merge prevents
+	// identical winners from collapsing or invalidating the rest of the scan.
+	bool NameWinner(const HatStack& hat, const RE::ObjectRefHandle& owner,
+		const Core::Effect& effect, const std::string& baseName, bool first)
+	{
+		auto& source = *hat.source;
+		if (!source.GetCount()) {
+			return false;
+		}
+		if (!source.extra) {
+			// The native split copies the source extra list even for plain items.
+			source.extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
+		}
+		const auto name = Core::ApplyPrefix(baseName, &effect);
+		ExactStack compare{ &source };
+		NameOne writer{ name, first && source.IsEquipped(), source.GetCount() > 1 && !first };
+		return hat.item->FindAndWriteStackData(compare, writer, true, owner) && writer.wrote;
+	}
+
+	Core::Totals ResetDays(std::uint32_t owner)
+	{
+		Core::Totals days;
+		if (const auto it = g_merchants.find(owner); it != g_merchants.end()) {
+			for (const auto faction : it->second) {
+				days[faction->GetFormID()] = faction->vendorData.lastDayReset;
+			}
+		}
+		return days;
+	}
+
+	// Snapshot original stacks only, under one lock. Newly split winners are
+	// never visited as fresh inventory. Never keep a stack pointer across pumps.
+	bool GatherHats(RE::BGSInventoryList& inventory, std::vector<HatStack>& hats)
+	{
+		for (auto& item : inventory.data) {
+			const auto armor = item.object ? item.object->As<RE::TESObjectARMO>() : nullptr;
+			if (!armor || !IsVanityHat(*armor)) {
+				continue;
+			}
+			for (auto stack = item.stackData.get(); stack; stack = stack->nextStack.get()) {
+				if (!stack->GetCount()) {
+					continue;
+				}
+				Core::StackKey key{ armor->GetFormID() };
+				if (const auto extra = stack->extra.get()) {
+					Core::TryInventoryLock<RE::BSReadWriteLock, false> read{ extra->extraRWLock };
+					if (!read) {
+						return false;
+					}
+					if (extra->extraData.HasType(RE::ExtraTextDisplayData::TYPE)) {
+						continue;
+					}
+					const auto uid = static_cast<RE::ExtraUniqueID*>(extra->extraData.GetByType(RE::ExtraUniqueID::TYPE));
+					if (uid && uid->uniqueID) {
+						key.base = uid->baseID;
+						key.unique = uid->uniqueID;
+					}
+				}
+				hats.push_back({ &item, stack, key, stack->GetCount() });
+			}
+		}
 		return true;
 	}
 
-	// Each NPC receives one persistent roll the first time they wear an unnamed
-	// vanity hat. Changing hats or reloading cells never rerolls them.
-	// If the inventory is busy, defer before spending a roll or touching
-	// effects. A busy effects list also defers; saved names prevent rerolls.
-	bool ProcessNPC(RE::Actor* actor, const Request& request)
+	// Migrate the old count-only merchant records and single NPC roll without
+	// making an entire actor permanently ineligible for new/spare hats.
+	bool ProcessStock(RE::TESObjectREFR* owner, Request& request, bool vendor)
 	{
-		const auto a_actorID = request.id;
-		const auto inventory = actor->inventoryList;
-		if (!inventory) {
-			return ClearEffects(actor);
+		const auto inventory = owner->inventoryList;
+		if (g_effects.empty()) {
+			return true;
 		}
-
-		std::string savedName;
-		bool hasHat = false;
+		if (!inventory) {
+			if (vendor && !request.sales.empty()) {
+				std::lock_guard guard{ g_stateMutex };
+				if (g_work.IsCurrent(request.generation)) {
+					for (const auto& [armor, count] : request.sales) {
+						auto& credit = g_state.vendorSeen[{ request.id, armor }];
+						credit = Core::WorkQueue::AddCount(credit, count);
+					}
+					request.sales.clear();
+				}
+			}
+			return true;
+		}
+		const auto base = owner->GetObjectReference();
+		const auto baseID = base ? base->GetFormID() : 0u;
+		const auto days = vendor ? ResetDays(request.id) : Core::Totals{};
+		bool more = false;
+		bool changed = false;
+		std::uint32_t budget = 32;
+		std::uint32_t won = 0;
 		{
 			Core::TryInventoryLock<RE::BSReadWriteLock, true> lock{ inventory->rwLock };
-			if (!lock || actor->inventoryList != inventory) {
+			if (!lock || owner->inventoryList != inventory) {
 				return false;
 			}
-			if (!g_work.IsCurrent(request.generation)) {
-				return true;
+			std::vector<HatStack> hats;
+			if (!GatherHats(*inventory, hats)) {
+				return false;
 			}
-			const auto wornHat = FindWornHat(*inventory);
-			if (wornHat.armor && wornHat.item && wornHat.stack) {
-				hasHat = true;
-				const auto base = actor->GetObjectReference();
-				const auto baseID = base ? base->GetFormID() : 0;
-				const bool named = wornHat.stack->extra && wornHat.stack->extra->HasType<RE::ExtraTextDisplayData>();
-				const Core::Effect* effect = nullptr;
-				bool rolled = false;
-				{
-					std::lock_guard stateLock{ g_stateMutex };
-					if (!g_work.IsCurrent(request.generation)) {
-						return true;
+			Core::Stock previous;
+			Core::Totals credits;
+			bool legacyMiss = false;
+			{
+				std::lock_guard guard{ g_stateMutex };
+				if (!g_work.IsCurrent(request.generation)) {
+					return true;
+				}
+				const auto oldBase = g_state.npcBases.find(request.id);
+				const bool reused = !vendor && Core::IsGeneratedReferenceID(request.id) &&
+					oldBase != g_state.npcBases.end() && oldBase->second && oldBase->second != baseID;
+				if (const auto found = g_state.stock.find(request.id); !reused && found != g_state.stock.end()) {
+					previous = found->second;
+				}
+				if (vendor) {
+					credits = request.sales;
+					for (auto it = g_state.vendorSeen.lower_bound({ request.id, 0 });
+					     it != g_state.vendorSeen.end() && it->first.first == request.id; ++it) {
+						auto& credit = credits[it->first.second];
+						credit = Core::WorkQueue::AddCount(credit, it->second);
 					}
-					auto& previousBase = g_state.npcBases[a_actorID];
-					if (Core::IsGeneratedReferenceID(a_actorID) && previousBase != 0 && previousBase != baseID) {
-						g_state.npcRolls.erase(a_actorID);
+				} else if (const auto old = g_state.npcRolls.find(request.id); !reused && old != g_state.npcRolls.end()) {
+					legacyMiss = old->second.empty();
+				}
+			}
+
+			previous.ObserveRestock(days);
+			Core::Stock next;
+			next.resetDays = days;
+			for (auto& hat : hats) {
+				hat.known = Core::Consume(previous.plain[hat.key], hat.count);
+				if (legacyMiss && hat.source->IsEquipped() && hat.known < hat.count) {
+					++hat.known;
+					legacyMiss = false;
+				}
+				if (vendor) {
+					hat.known += Core::Consume(credits[hat.key.armor], hat.count - hat.known);
+				}
+				auto& seen = next.plain[hat.key];
+				seen = Core::WorkQueue::AddCount(seen, hat.known);
+				if (hat.known == hat.count) {
+					continue;
+				}
+				if (!budget || more) {
+					more = true;
+					continue;
+				}
+
+				// Try before drawing any chance or calling the native extra-list
+				// copy. The engine lock supports recursive access by its writer.
+				std::optional<Core::TryInventoryLock<RE::BSReadWriteLock, true>> extraLock;
+				if (const auto extra = hat.source->extra.get()) {
+					extraLock.emplace(extra->extraRWLock);
+					if (!*extraLock) {
+						more = true;
+						continue;
 					}
-					previousBase = baseID;
-					// One roll per NPC, spent only on an unnamed worn hat.
-					if (!named && !g_effects.empty() && !g_state.npcRolls.contains(a_actorID)) {
-						effect = Roll() < g_chance ? Core::Pick(g_effects, Roll()) : nullptr;
-						g_state.npcRolls.emplace(a_actorID, effect ? effect->id : std::string{});
-						rolled = true;
+					if (extra->extraData.HasType(RE::ExtraTextDisplayData::TYPE)) {
+						continue;
 					}
 				}
-				if (rolled) {
-					REX::INFO("NPC {:08X} received its one-time hat roll: {}", a_actorID, effect ? effect->id : "no effect");
-					if (effect) {
-						const char* current = wornHat.item->GetDisplayFullName(wornHat.stack->extra.get());
-						const std::string name = current && *current ? current : ArmorName(wornHat.armor);
-						if (!name.empty()) {
-							if (!wornHat.stack->extra) {
-								wornHat.stack->extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
-							}
-							wornHat.stack->extra->SetOverrideName(Core::ApplyPrefix(name, effect).c_str());
+				const auto armor = hat.item->object->As<RE::TESObjectARMO>();
+				const std::string name = ArmorName(armor);
+				if (name.empty()) {
+					continue;
+				}
+				const auto result = Core::RollUnits(hat.count, hat.known, budget,
+					vendor ? g_vendorChance : g_chance, Roll, [&](bool first) {
+						const auto effect = Core::Pick(g_effects, Roll());
+						if (!effect) {
+							return false;
 						}
+						changed = true;
+						return NameWinner(hat, inventory->owner, *effect, name, first);
+					});
+				won += result.won;
+				seen = Core::WorkQueue::AddCount(seen, result.attempted - result.won);
+				if (result.writeFailed) {
+					REX::WARN("failed to name one hat {:08X} in {:08X}; no fallback stack", hat.key.armor, request.id);
+				}
+				more = result.attempted < hat.count - hat.known;
+			}
+
+			std::erase_if(next.plain, [](const auto& pair) { return pair.second == 0; });
+			{
+				std::lock_guard guard{ g_stateMutex };
+				if (!g_work.IsCurrent(request.generation)) {
+					return true;
+				}
+				if (vendor) {
+					auto it = g_state.vendorSeen.lower_bound({ request.id, 0 });
+					while (it != g_state.vendorSeen.end() && it->first.first == request.id) {
+						it = g_state.vendorSeen.erase(it);
+					}
+				} else {
+					g_state.npcRolls.erase(request.id);
+					g_state.npcBases.erase(request.id);
+					if (!next.plain.empty() && Core::IsGeneratedReferenceID(request.id)) {
+						g_state.npcBases[request.id] = baseID;
 					}
 				}
-				savedName = SavedName(wornHat.stack->extra.get());
+				if (next.plain.empty() && next.resetDays.empty()) {
+					g_state.stock.erase(request.id);
+				} else {
+					g_state.stock[request.id] = std::move(next);
+				}
+				request.sales.clear();
 			}
 		}
-		// Visual operations can touch the scene graph. Never do them while an
-		// inventory lock (or the private queue/state lock) is held.
-		if (g_work.IsCurrent(request.generation)) {
-			if (const auto loaded = hasHat ? FindLoaded(savedName) : nullptr) {
-				return Apply(actor, *loaded, true);
-			} else {
-				return ClearEffects(actor);
-			}
+		if (changed) {
+			owner->AddChange(RE::CHANGE_TYPES::kRefrInventory);
 		}
-		return true;
+		if (budget < 32) {
+			REX::INFO("{} {:08X}: rolled {} individual hats, {} unusual", vendor ? "vendor" : "NPC", request.id, 32 - budget, won);
+		}
+		return !more;
 	}
 
-	// The player never rolls or renames anything.
-	bool ProcessPlayer(RE::Actor* player, const Request& request)
+	// Read the current equipped instance afresh, even on a visual-only retry.
+	// No inventory edits, RNG, or references retained from earlier frames.
+	bool RefreshWorn(RE::Actor* actor, const Request& request)
 	{
-		const auto inventory = player->inventoryList;
+		const auto inventory = actor->inventoryList;
 		if (!inventory) {
+			g_work.CheckLater(request);
 			return true;
 		}
 		std::string savedName;
 		{
 			Core::TryInventoryLock<RE::BSReadWriteLock, false> lock{ inventory->rwLock };
-			if (!lock || player->inventoryList != inventory) {
+			if (!lock || actor->inventoryList != inventory) {
 				return false;
-			}
-			if (!g_work.IsCurrent(request.generation)) {
-				return true;
 			}
 			const auto wornHat = FindWornHat(*inventory);
 			if (wornHat.stack) {
-				savedName = SavedName(wornHat.stack->extra.get());
+				if (const auto extra = wornHat.stack->extra.get()) {
+					Core::TryInventoryLock<RE::BSReadWriteLock, false> read{ extra->extraRWLock };
+					if (!read) {
+						return false;
+					}
+					savedName = SavedName(extra);
+				}
 			}
 		}
-		if (g_work.IsCurrent(request.generation)) {
-			if (const auto loaded = FindLoaded(savedName)) {
-				return Apply(player, *loaded, true);
-			} else {
-				return ClearEffects(player);
-			}
+		if (!g_work.IsCurrent(request.generation)) {
+			return true;
 		}
-		return true;
+		if (const auto loaded = FindLoaded(savedName)) {
+			return Apply(actor, *loaded, true, request);
+		}
+		return ClearEffects(actor);
 	}
 
 	bool ProcessWorldItem(RE::TESObjectREFR* ref, const Request& request)
@@ -502,12 +736,12 @@ namespace
 			// Existing name data is the per-reference processed marker. It may
 			// already contain our effect prefix, or belong to another mod.
 			if (const auto loaded = FindLoaded(savedName)) {
-				return Apply(ref, *loaded, false);
+				return Apply(ref, *loaded, false, request);
 			}
 			return true;
 		}
 		// Dropped hats (FFxxxxxx) show an existing effect above but never roll.
-		if (Core::IsGeneratedReferenceID(a_formID) || g_effects.empty()) {
+		if (!(request.flags & Core::WorkQueue::kRefresh) || Core::IsGeneratedReferenceID(a_formID) || g_effects.empty()) {
 			return true;
 		}
 		{
@@ -543,101 +777,7 @@ namespace
 			}
 			ref->extraList->SetOverrideName(name.c_str());
 			REX::INFO("placed world hat {:08X} rolled {}", a_formID, chosen->effect.id);
-			return Apply(ref, *chosen, false);
-		}
-		return true;
-	}
-
-	// Roll every previously-unmarked vanity-hat stack in a real merchant stock
-	// reference. ExtraTextDisplayData is saved with the item stack, so both a
-	// successful roll and a failed roll survive save/load and barter transfers.
-	// Credit sales exactly once, only after the inventory try-lock succeeds.
-	// If the reference is not materialized, keep the credit for a later scan.
-	void ApplySaleCredits(const Request& request)
-	{
-		std::lock_guard stateLock{ g_stateMutex };
-		if (!g_work.IsCurrent(request.generation)) {
-			return;
-		}
-		for (const auto& [armor, count] : request.sales) {
-			auto& seen = g_state.vendorSeen[{ request.id, armor }];
-			seen = Core::WorkQueue::AddCount(seen, count);
-		}
-	}
-
-	bool ProcessVendorStock(RE::TESObjectREFR* container, const Request& request)
-	{
-		const auto a_containerID = request.id;
-		const auto inventory = container ? container->inventoryList : nullptr;
-		if (!inventory || g_effects.empty()) {
-			ApplySaleCredits(request);
-			return true;
-		}
-
-		std::uint32_t rolled = 0;
-		Core::TryInventoryLock<RE::BSReadWriteLock, true> lock{ inventory->rwLock };
-		if (!lock || container->inventoryList != inventory) {
-			return false;
-		}
-		if (!g_work.IsCurrent(request.generation)) {
-			return true;
-		}
-		ApplySaleCredits(request);
-		for (auto& item : inventory->data) {
-			const auto armor = item.object ? item.object->As<RE::TESObjectARMO>() : nullptr;
-			if (!armor || !IsVanityHat(*armor)) {
-				continue;
-			}
-			const auto key = std::pair{ a_containerID, armor->GetFormID() };
-			std::uint32_t seen = 0;
-			{
-				std::lock_guard stateLock{ g_stateMutex };
-				if (!g_work.IsCurrent(request.generation)) {
-					return true;
-				}
-				seen = g_state.vendorSeen[key];
-			}
-			std::uint32_t unnamed = 0;
-			for (auto stack = item.stackData.get(); stack; stack = stack->nextStack.get()) {
-				if (!stack->extra || !stack->extra->HasType<RE::ExtraTextDisplayData>()) {
-					unnamed = Core::WorkQueue::AddCount(unnamed, stack->GetCount());
-				}
-			}
-			std::uint32_t fresh = unnamed > seen ? unnamed - seen : 0;
-			for (auto stack = item.stackData.get(); stack && fresh; stack = stack->nextStack.get()) {
-				if (stack->extra && stack->extra->HasType<RE::ExtraTextDisplayData>()) {
-					continue;
-				}
-				const auto count = stack->GetCount();
-				fresh -= std::min(fresh, count);
-				++rolled;
-				if (Roll() >= g_vendorChance) {
-					continue;
-				}
-				const auto effect = Core::Pick(g_effects, Roll());
-				const char* current = item.GetDisplayFullName(stack->extra.get());
-				std::string name = current && *current ? current : ArmorName(armor);
-				if (!effect || name.empty()) {
-					continue;
-				}
-				name = Core::ApplyPrefix(name, effect);
-				if (!stack->extra) {
-					stack->extra = RE::BSTSmartPointer<RE::ExtraDataList>(new RE::ExtraDataList());
-				}
-				stack->extra->SetOverrideName(name.c_str());
-				unnamed -= std::min(unnamed, count);
-				REX::INFO("vendor stock {:08X} rolled {}", a_containerID, effect->id);
-			}
-			{
-				std::lock_guard stateLock{ g_stateMutex };
-				if (!g_work.IsCurrent(request.generation)) {
-					return true;
-				}
-				g_state.vendorSeen[key] = unnamed;
-			}
-		}
-		if (rolled) {
-			REX::INFO("rolled {} new vanity-hat stock stacks in vendor container {:08X}", rolled, a_containerID);
+			return Apply(ref, *chosen, false, request);
 		}
 		return true;
 	}
@@ -662,13 +802,13 @@ namespace
 			}
 		}
 		if (request.flags & Core::WorkQueue::kScanVendors) {
-			for (const auto id : g_vendorContainerIDs) {
+			for (const auto& [id, factions] : g_merchants) {
 				g_work.EnqueueCurrent(request.generation, id);
 			}
 		}
 	}
 
-	bool ProcessRequest(const Request& request)
+	bool ProcessRequest(Request& request)
 	{
 		if (!request.id) {
 			ExpandScan(request);
@@ -693,14 +833,29 @@ namespace
 		if (!g_work.IsCurrent(request.generation)) {
 			return true;
 		}
-		if (g_vendorContainerIDs.contains(request.id)) {
-			return ProcessVendorStock(ref.get(), request);
-		}
 		if (!ref) {
 			return true;  // unloaded/deleted; a later load event may enqueue it again
 		}
+		if (g_merchants.contains(request.id)) {
+			return !(request.flags & Core::WorkQueue::kRefresh) || ProcessStock(ref.get(), request, true);
+		}
 		if (const auto actor = ref->As<RE::Actor>()) {
-			return request.id == kPlayerID ? ProcessPlayer(actor, request) : ProcessNPC(actor, request);
+			if ((request.flags & Core::WorkQueue::kRefresh) && !actor->inventoryList) {
+				// Object-loaded may precede creation of the actual inventory.
+				if (request.visualCheck < 3) {
+					g_work.CheckLater(request, Core::WorkQueue::Clock::now(), true);
+				}
+				return true;
+			}
+			if (request.id != kPlayerID && (request.flags & Core::WorkQueue::kRefresh)) {
+				if (!ProcessStock(actor, request, false)) {
+					return false;
+				}
+				// Contended scene work must not repeat the inventory operation.
+				request.flags = Core::WorkQueue::kVisual;
+				request.visualCheck = 0;
+			}
+			return RefreshWorn(actor, request);
 		}
 		if (request.flags & Core::WorkQueue::kWorld) {
 			return ProcessWorldItem(ref.get(), request);
@@ -735,6 +890,15 @@ namespace
 		}
 	}
 
+	struct SavedStock
+	{
+		std::uint32_t owner, ownerBase, armor, uidBase, unique, count;
+	};
+	struct SavedReset
+	{
+		std::uint32_t owner, faction, day;
+	};
+
 	struct SavedVendor
 	{
 		std::uint32_t container, armor, count;
@@ -749,6 +913,21 @@ namespace
 		{
 			std::lock_guard stateLock{ g_stateMutex };
 			snapshot = g_state;
+		}
+		if (a_intfc->OpenRecord(kStockRecord, 1)) {
+			for (const auto& [owner, stock] : snapshot.stock) {
+				const auto base = snapshot.npcBases.contains(owner) ? snapshot.npcBases.at(owner) : 0u;
+				for (const auto& [key, count] : stock.plain) {
+					a_intfc->WriteRecordData(SavedStock{ owner, base, key.armor, key.base, key.unique, count });
+				}
+			}
+		}
+		if (a_intfc->OpenRecord(kResetRecord, 1)) {
+			for (const auto& [owner, stock] : snapshot.stock) {
+				for (const auto& [faction, day] : stock.resetDays) {
+					a_intfc->WriteRecordData(SavedReset{ owner, faction, day });
+				}
+			}
 		}
 		if (a_intfc->OpenRecord(kNPCRecord, kNPCRecordVersion)) {
 			a_intfc->WriteRecordData(static_cast<std::uint32_t>(snapshot.npcRolls.size()));
@@ -813,6 +992,34 @@ namespace
 						restored.npcBases[*actorID] = a_intfc->ResolveFormID(saved.baseID).value_or(0);
 					}
 				}
+			} else if (type == kStockRecord && version == 1) {
+				for (std::uint32_t i = 0; i < length / sizeof(SavedStock); ++i) {
+					SavedStock saved{};
+					if (a_intfc->ReadRecordData(saved) != sizeof(saved)) {
+						break;
+					}
+					const auto owner = a_intfc->ResolveFormID(saved.owner);
+					const auto armor = a_intfc->ResolveFormID(saved.armor);
+					const auto uidBase = saved.uidBase ? a_intfc->ResolveFormID(saved.uidBase).value_or(0) : 0u;
+					if (owner && armor && saved.count && (!saved.uidBase || uidBase)) {
+						restored.stock[*owner].plain[{ *armor, uidBase, saved.unique }] = saved.count;
+						if (saved.ownerBase) {
+							restored.npcBases[*owner] = a_intfc->ResolveFormID(saved.ownerBase).value_or(0);
+						}
+					}
+				}
+			} else if (type == kResetRecord && version == 1) {
+				for (std::uint32_t i = 0; i < length / sizeof(SavedReset); ++i) {
+					SavedReset saved{};
+					if (a_intfc->ReadRecordData(saved) != sizeof(saved)) {
+						break;
+					}
+					const auto owner = a_intfc->ResolveFormID(saved.owner);
+					const auto faction = a_intfc->ResolveFormID(saved.faction);
+					if (owner && faction) {
+						restored.stock[*owner].resetDays[*faction] = saved.day;
+					}
+				}
 			} else if (type == kWorldRecord && version == 1) {
 				for (std::uint32_t i = 0; i < length / sizeof(std::uint32_t); ++i) {
 					std::uint32_t id = 0;
@@ -837,7 +1044,7 @@ namespace
 				}
 			}
 		}
-		REX::INFO("restored {} NPC, {} world and {} vendor roll records", restored.npcRolls.size(), restored.worldRolls.size(), restored.vendorSeen.size());
+		REX::INFO("restored {} inventory owners, {} world, {} legacy NPC and {} vendor credits", restored.stock.size(), restored.worldRolls.size(), restored.npcRolls.size(), restored.vendorSeen.size());
 		{
 			std::lock_guard stateLock{ g_stateMutex };
 			g_state = std::move(restored);
