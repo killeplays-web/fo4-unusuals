@@ -43,8 +43,8 @@ The NIF itself must already be installed at that path, and its material/texture 
 ## 0.3.2 — inventory deadlock fix
 
 - Engine events only enqueue reference IDs and sale counts in a private, deduplicated queue. They no longer enter the F4SE task queue while holding an inventory lock.
-- One permanent F4SE task drains a bounded batch, at most 24 references per 16 ms with a cooperative 2 ms budget. Busy form-map or inventory locks defer work without spending a roll or clearing an effect.
-- Player reads and NPC/vendor writes use native non-blocking locks. References are resolved and pinned per attempt; scene-graph changes occur outside inventory locks.
+- One permanent F4SE task drains a bounded batch, at most 24 references per 16 ms with a cooperative 2 ms budget. Busy form-map, inventory or effects-list locks defer work without spending a roll or clearing an effect.
+- Player reads and NPC/vendor writes use native non-blocking locks. References are resolved and pinned per attempt; scene-graph changes occur outside inventory locks. Existing effect handles are compared without resolving references under the effects-list lock.
 - The queue is paused/reset across save transitions and stale retries are rejected. Existing NPC, world and vendor serialization records and the `LHAT` ID are unchanged.
 - Regression tests cover contention, release-after-success, deduplication, concurrent producers, credit preservation and stale work rejection.
 

@@ -310,35 +310,66 @@ namespace
 		return result;
 	}
 
-	// Stops our effects on a_ref, leaving one instance of a_keep running.
-	// Returns true if a_keep was already running.
-	bool StopEffects(RE::TESObjectREFR* a_ref, const RE::BGSArtObject* a_keep = nullptr)
+	enum class EffectScan
 	{
-		bool kept = false;
+		kBusy,
+		kNone,
+		kKept
+	};
+
+	// CommonLib's ForEachModelEffect takes a blocking spin lock. Try the
+	// same native lock explicitly instead, and compare handles rather than
+	// resolving target pointers while holding the effects-list lock.
+	EffectScan StopEffects(RE::TESObjectREFR* a_ref, const RE::BGSArtObject* a_keep = nullptr)
+	{
 		const auto lists = RE::ProcessLists::GetSingleton();
 		if (!lists) {
-			return kept;
+			return EffectScan::kBusy;
 		}
-		lists->ForEachModelEffect([&](RE::ModelReferenceEffect* a_effect) {
+		const auto target = a_ref->GetHandle();
+		if (!target) {
+			return EffectScan::kNone;
+		}
+		std::unique_lock effectsLock{ lists->magicEffectsLock, std::try_to_lock };
+		if (!effectsLock) {
+			return EffectScan::kBusy;
+		}
+		bool kept = false;
+		for (const auto& temp : lists->magicEffects) {
+			const auto effect = temp ? temp->As<RE::ModelReferenceEffect>() : nullptr;
+			if (!effect || effect->finished || effect->target != target) {
+				continue;
+			}
 			const bool ours = std::any_of(g_loaded.begin(), g_loaded.end(),
-				[a_effect](const Loaded& a_loaded) { return a_loaded.art && a_loaded.art == a_effect->artObject; });
-			if (ours && !a_effect->finished && a_effect->target.get().get() == a_ref) {
-				if (!kept && a_keep && a_effect->artObject == a_keep) {
+				[effect](const Loaded& loaded) { return loaded.art && loaded.art == effect->artObject; });
+			if (ours) {
+				if (!kept && a_keep && effect->artObject == a_keep) {
 					kept = true;
 				} else {
-					a_effect->finished = true;
+					effect->finished = true;
 				}
 			}
-			return RE::BSContainer::ForEachResult::kContinue;
-		});
-		return kept;
+		}
+		return kept ? EffectScan::kKept : EffectScan::kNone;
 	}
 
-	void Apply(RE::TESObjectREFR* a_ref, const Loaded& a_loaded, bool a_worn)
+	bool ClearEffects(RE::TESObjectREFR* ref)
+	{
+		return StopEffects(ref) != EffectScan::kBusy;
+	}
+
+	bool Apply(RE::TESObjectREFR* a_ref, const Loaded& a_loaded, bool a_worn)
 	{
 		const auto root = a_ref->Get3D();
-		if (!root || !a_loaded.art || StopEffects(a_ref, a_loaded.art)) {
-			return;
+		if (!root || !a_loaded.art) {
+			return true;
+		}
+		const auto scan = StopEffects(a_ref, a_loaded.art);
+		if (scan == EffectScan::kBusy) {
+			return false;
+		}
+		if (scan == EffectScan::kKept) {
+			return true;
 		}
 		RE::NiAVObject* node = nullptr;
 		if (a_worn) {
@@ -346,19 +377,19 @@ namespace
 			node = root->GetObjectByName(RE::BSFixedString(wanted.empty() ? "HEAD" : wanted.c_str()));
 		}
 		a_ref->ApplyArtObject(a_loaded.art, -1.0F, nullptr, false, false, node);
+		return true;
 	}
 
 	// Each NPC receives one persistent roll the first time they wear an unnamed
 	// vanity hat. Changing hats or reloading cells never rerolls them.
-	// A false return means the inventory was busy; defer the whole request
-	// without spending a roll, modifying the inventory or touching its effects.
+	// If the inventory is busy, defer before spending a roll or touching
+	// effects. A busy effects list also defers; saved names prevent rerolls.
 	bool ProcessNPC(RE::Actor* actor, const Request& request)
 	{
 		const auto a_actorID = request.id;
 		const auto inventory = actor->inventoryList;
 		if (!inventory) {
-			StopEffects(actor);
-			return true;
+			return ClearEffects(actor);
 		}
 
 		std::string savedName;
@@ -416,9 +447,9 @@ namespace
 		// inventory lock (or the private queue/state lock) is held.
 		if (g_work.IsCurrent(request.generation)) {
 			if (const auto loaded = hasHat ? FindLoaded(savedName) : nullptr) {
-				Apply(actor, *loaded, true);
+				return Apply(actor, *loaded, true);
 			} else {
-				StopEffects(actor);
+				return ClearEffects(actor);
 			}
 		}
 		return true;
@@ -447,23 +478,23 @@ namespace
 		}
 		if (g_work.IsCurrent(request.generation)) {
 			if (const auto loaded = FindLoaded(savedName)) {
-				Apply(player, *loaded, true);
+				return Apply(player, *loaded, true);
 			} else {
-				StopEffects(player);
+				return ClearEffects(player);
 			}
 		}
 		return true;
 	}
 
-	void ProcessWorldItem(RE::TESObjectREFR* ref, const Request& request)
+	bool ProcessWorldItem(RE::TESObjectREFR* ref, const Request& request)
 	{
 		const auto a_formID = request.id;
 		if (!ref || !ref->GetObjectReference()) {
-			return;
+			return true;
 		}
 		const auto armor = ref->GetObjectReference()->As<RE::TESObjectARMO>();
 		if (!armor || !IsVanityHat(*armor)) {
-			return;
+			return true;
 		}
 
 		const auto savedName = SavedName(ref->extraList.get());
@@ -471,25 +502,25 @@ namespace
 			// Existing name data is the per-reference processed marker. It may
 			// already contain our effect prefix, or belong to another mod.
 			if (const auto loaded = FindLoaded(savedName)) {
-				Apply(ref, *loaded, false);
+				return Apply(ref, *loaded, false);
 			}
-			return;
+			return true;
 		}
 		// Dropped hats (FFxxxxxx) show an existing effect above but never roll.
 		if (Core::IsGeneratedReferenceID(a_formID) || g_effects.empty()) {
-			return;
+			return true;
 		}
 		{
 			std::lock_guard stateLock{ g_stateMutex };
 			if (!g_work.IsCurrent(request.generation) || g_state.worldRolls.contains(a_formID)) {
-				return;
+				return true;
 			}
 		}
 
 		const char* rawName = ArmorName(armor);
 		std::string name = rawName ? rawName : "";
 		if (name.empty()) {
-			return;
+			return true;
 		}
 
 		const Loaded* chosen = nullptr;
@@ -502,7 +533,7 @@ namespace
 		{
 			std::lock_guard stateLock{ g_stateMutex };
 			if (!g_work.IsCurrent(request.generation)) {
-				return;
+				return true;
 			}
 			g_state.worldRolls.insert(a_formID);  // failed rolls are remembered without renaming
 		}
@@ -512,8 +543,9 @@ namespace
 			}
 			ref->extraList->SetOverrideName(name.c_str());
 			REX::INFO("placed world hat {:08X} rolled {}", a_formID, chosen->effect.id);
-			Apply(ref, *chosen, false);
+			return Apply(ref, *chosen, false);
 		}
+		return true;
 	}
 
 	// Roll every previously-unmarked vanity-hat stack in a real merchant stock
@@ -671,7 +703,7 @@ namespace
 			return request.id == kPlayerID ? ProcessPlayer(actor, request) : ProcessNPC(actor, request);
 		}
 		if (request.flags & Core::WorkQueue::kWorld) {
-			ProcessWorldItem(ref.get(), request);
+			return ProcessWorldItem(ref.get(), request);
 		}
 		return true;
 	}
