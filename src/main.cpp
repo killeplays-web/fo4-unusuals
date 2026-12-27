@@ -983,7 +983,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 	F4SE::Init(a_f4se);
 	const auto tasks = F4SE::GetTaskInterface();
 	if (!tasks || tasks->Version() < F4SE::TaskInterface::kVersion) {
-		REX::ERROR("F4SE permanent task interface unavailable");
+		REX::WARN("F4SE permanent task interface unavailable");
 		return false;
 	}
 	if (const auto* serialization = F4SE::GetSerializationInterface()) {
